@@ -132,13 +132,17 @@ class SAMLSSOView(PolicyAccessView):
         except FlowNonApplicableException:
             raise Http404 from None
         plan.append_stage(in_memory_stage(SAMLFlowFinalView))
+        auth_n_request = self.plan_context.get(PLAN_CONTEXT_SAML_AUTH_N_REQUEST)
+        resolved_binding = self.provider.sp_binding
+        if auth_n_request and getattr(auth_n_request, "cfg", None):
+            resolved_binding = auth_n_request.cfg.sp_binding or self.provider.sp_binding
         return plan.to_redirect(
             request,
             self.provider.authorization_flow,
             next=self.get_resume_url(),
             allowed_silent_types=(
                 [SAMLFlowFinalView]
-                if self.provider.sp_binding in [SAMLBindings.POST, SAMLBindings.REDIRECT]
+                if resolved_binding in [SAMLBindings.POST, SAMLBindings.REDIRECT]
                 # Under continuous login, other tabs hold whenever the authorization flow has
                 # bound stages, and only the flow interface tells them when this tab is done.
                 and (not ContinuousLogin.get() or not self.continuous_login_hold_required())

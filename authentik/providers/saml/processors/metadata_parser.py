@@ -1,5 +1,8 @@
 """SAML ServiceProvider Metadata Parser and dataclass"""
 
+from __future__ import annotations
+
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import xmlsec
@@ -17,7 +20,15 @@ from authentik.common.saml.constants import (
 from authentik.crypto.models import CertificateKeyPair, CertificateKeyPairRing, format_cert
 from authentik.flows.models import Flow
 from authentik.lib.xml import lxml_from_string
-from authentik.providers.saml.models import SAMLBindings, SAMLPropertyMapping, SAMLProvider
+from authentik.providers.saml.models import SAMLSP, SAMLBindings, SAMLPropertyMapping, SAMLProvider
+from authentik.providers.saml.processors.entities import (
+    APPLY_POLICY_FORCE,
+    APPLY_POLICY_IF_NOT_DEVIATED,
+    MetadataApplyResult,
+    MetadataCompareResult,
+    SAMLSPEntityApplier,
+    compare_sp,
+)
 from authentik.sources.saml.models import SAMLNameIDPolicy
 
 LOGGER = get_logger()
@@ -26,6 +37,37 @@ LOGGER = get_logger()
 # POST is preferred as the Redirect binding must not be used to deliver a Response
 # (SAML 2.0 Profiles, 4.1.2) and only a POST SLS binding allows back-channel logout.
 BINDING_PREFERENCE = (SAMLBindings.POST, SAMLBindings.REDIRECT)
+
+__all__ = [
+    "APPLY_POLICY_FORCE",
+    "APPLY_POLICY_IF_NOT_DEVIATED",
+    "MetadataApplyResult",
+    "MetadataCompareResult",
+    "ServiceProviderMetadata",
+    "ServiceProviderMetadataParser",
+]
+
+
+def pick_display_name(entity: etree.Element) -> str | None:
+    """The entity's mdui DisplayName, English first, then the first one given."""
+    nodes = entity.xpath(
+        "./md:Extensions/mdui:UIInfo/mdui:DisplayName | "
+        "./md:SPSSODescriptor/md:Extensions/mdui:UIInfo/mdui:DisplayName | "
+        "./md:IDPSSODescriptor/md:Extensions/mdui:UIInfo/mdui:DisplayName",
+        namespaces=NS_MAP,
+    )
+    names = [
+        (
+            node.attrib.get("{http://www.w3.org/XML/1998/namespace}lang", ""),
+            (node.text or "").strip(),
+        )
+        for node in nodes
+    ]
+    names = [(lang, text) for lang, text in names if text]
+    for lang, text in names:
+        if lang.lower() == "en" or lang.lower().startswith("en-"):
+            return text
+    return names[0][1] if names else None
 
 
 @dataclass(slots=True)
@@ -49,6 +91,8 @@ class ServiceProviderMetadata:
     # Single Logout Service (optional)
     sls_binding: str | None = None
     sls_location: str | None = None
+
+    display_name: str | None = None
 
     @transaction.atomic
     def to_provider(
@@ -116,6 +160,29 @@ class ServiceProviderMetadata:
 
         provider.save()
 
+    def compare_sp(
+        self, parent: SAMLProvider, *, target: SAMLSP | None = None
+    ) -> MetadataCompareResult:
+        """Compare the metadata with the SP entity under `parent` (federation)."""
+        return compare_sp(self, parent=parent, target=target)
+
+    def to_sp(
+        self,
+        parent: SAMLProvider,
+        *,
+        policy: str = APPLY_POLICY_IF_NOT_DEVIATED,
+        target: SAMLSP | None = None,
+        create_missing_rings: bool = True,
+    ) -> MetadataApplyResult:
+        """Create or update the SP entity under `parent` (federation), using `policy`."""
+        return SAMLSPEntityApplier.apply(
+            self,
+            parent=parent,
+            policy=policy,
+            target=target,
+            create_missing_rings=create_missing_rings,
+        )
+
 
 class ServiceProviderMetadataParser:
     """Service-Provider Metadata Parser"""
@@ -135,7 +202,7 @@ class ServiceProviderMetadataParser:
     def get_signing_cert(self, root: etree.Element) -> CertificateKeyPair | None:
         """Extract signing X509Certificate from metadata, when given."""
         signing_certs = root.xpath(
-            '//md:SPSSODescriptor/md:KeyDescriptor[@use="signing"]//ds:X509Certificate/text()',
+            './md:SPSSODescriptor/md:KeyDescriptor[@use="signing"]//ds:X509Certificate/text()',
             namespaces=NS_MAP,
         )
         if len(signing_certs) < 1:
@@ -153,7 +220,7 @@ class ServiceProviderMetadataParser:
     def get_encryption_cert(self, root: etree.Element) -> CertificateKeyPair | None:
         """Extract encryption X509Certificate from metadata, when given."""
         encryption_certs = root.xpath(
-            '//md:SPSSODescriptor/md:KeyDescriptor[@use="encryption"]//ds:X509Certificate/text()',
+            './md:SPSSODescriptor/md:KeyDescriptor[@use="encryption"]//ds:X509Certificate/text()',
             namespaces=NS_MAP,
         )
         if len(encryption_certs) < 1:
@@ -175,7 +242,7 @@ class ServiceProviderMetadataParser:
         algorithms as `<md:EncryptionMethod>` elements in the SP's order of preference.
         We honor that order and return the first block cipher we support."""
         algorithms = root.xpath(
-            '//md:SPSSODescriptor/md:KeyDescriptor[@use="encryption"]'
+            './md:SPSSODescriptor/md:KeyDescriptor[@use="encryption"]'
             "/md:EncryptionMethod/@Algorithm",
             namespaces=NS_MAP,
         )
@@ -195,14 +262,14 @@ class ServiceProviderMetadataParser:
         `use="signing"`/`"encryption"` select the respective KeyDescriptors, while `use=None`
         selects KeyDescriptors with no `use` attribute (usable for either purpose)."""
         if use == "signing":
-            xp = "//md:SPSSODescriptor/md:KeyDescriptor[@use='signing']//ds:X509Certificate/text()"
+            xp = "./md:SPSSODescriptor/md:KeyDescriptor[@use='signing']//ds:X509Certificate/text()"
         elif use == "encryption":
             xp = (
-                "//md:SPSSODescriptor/md:KeyDescriptor[@use='encryption']"
+                "./md:SPSSODescriptor/md:KeyDescriptor[@use='encryption']"
                 "//ds:X509Certificate/text()"
             )
         elif use is None:
-            xp = "//md:SPSSODescriptor/md:KeyDescriptor[not(@use)]//ds:X509Certificate/text()"
+            xp = "./md:SPSSODescriptor/md:KeyDescriptor[not(@use)]//ds:X509Certificate/text()"
         else:
             raise ValueError("Invalid use")
 
@@ -214,7 +281,7 @@ class ServiceProviderMetadataParser:
         return out
 
     def select_endpoint(
-        self, endpoints: list[etree.Element]
+        self, endpoints: list[etree.Element], *, prefer_default: bool = False
     ) -> tuple[SAMLBindings, str] | tuple[None, None]:
         """Select the endpoint authentik should use out of `endpoints`, ignoring any endpoint
         with a binding we don't support. Endpoints are picked by `BINDING_PREFERENCE` first,
@@ -237,6 +304,10 @@ class ServiceProviderMetadataParser:
         endpoint, binding, location = sorted(
             supported,
             key=lambda endpoint: (
+                # Federation metadata marks the endpoint to use with isDefault
+                (endpoint[0].attrib.get("isDefault", "").lower() != "true")
+                if prefer_default
+                else 0,
                 BINDING_PREFERENCE.index(endpoint[1]),
                 endpoint[0].attrib.get("isDefault", "").lower() != "true",
             ),
@@ -246,7 +317,7 @@ class ServiceProviderMetadataParser:
     def check_signature(self, root: etree.Element, keypair: CertificateKeyPair):
         """If Metadata is signed, check validity of signature"""
         xmlsec.tree.add_ids(root, ["ID"])
-        signature_nodes = root.xpath("/md:EntityDescriptor/ds:Signature", namespaces=NS_MAP)
+        signature_nodes = root.xpath("./ds:Signature", namespaces=NS_MAP)
         if len(signature_nodes) != 1:
             return
 
@@ -265,13 +336,86 @@ class ServiceProviderMetadataParser:
             except Exception as exc:
                 raise ValueError("Failed to verify Metadata signature") from exc
 
-    def parse(self, raw_xml: str) -> ServiceProviderMetadata:
-        """Parse raw XML to ServiceProviderMetadata"""
+    def _require_trust(self) -> None:
         if self.signing_certificate is None and not self.accept_published_certs:
             raise ValueError(
                 "Metadata needs a trust certificate, the certificates in the metadata are not "
                 "accepted"
             )
+
+    def _check_entity_signature(self, entity: etree.Element) -> None:
+        """With a trust certificate the element must be signed by it. Without one, a signature
+        that is present is checked against the certificate the metadata advertises."""
+        if self.signing_certificate is not None:
+            if not entity.xpath("./ds:Signature", namespaces=NS_MAP):
+                raise ValueError("Metadata is not signed, but a trust certificate is required")
+            self.check_signature(entity, self.signing_certificate)
+        else:
+            signing_keypair = self.get_signing_cert(entity)
+            if signing_keypair:
+                self.check_signature(entity, signing_keypair)
+
+    def parse(self, raw_xml: str) -> ServiceProviderMetadata:
+        """Parse raw XML of one SP EntityDescriptor to ServiceProviderMetadata"""
+        self._require_trust()
+        root = lxml_from_string(raw_xml.encode())
+        if root.tag == f"{{{NS_SAML_METADATA}}}EntitiesDescriptor":
+            # An aggregate with exactly one SP entity is parsed like a single document
+            if self.signing_certificate is not None:
+                if not root.xpath("./ds:Signature", namespaces=NS_MAP):
+                    raise ValueError("Metadata is not signed, but a trust certificate is required")
+                self.check_signature(root, self.signing_certificate)
+            entities = [
+                entity
+                for entity in root.iter(f"{{{NS_SAML_METADATA}}}EntityDescriptor")
+                if entity.find(f"{{{NS_SAML_METADATA}}}SPSSODescriptor") is not None
+            ]
+            if not entities:
+                raise ValueError("Metadata has no SP EntityDescriptor")
+            if len(entities) > 1:
+                raise ValueError("Metadata has multiple SP entities")
+            if self.signing_certificate is None:
+                self._check_entity_signature(entities[0])
+            return self._parse_entity(entities[0])
+        self._check_entity_signature(root)
+        return self._parse_entity(root)
+
+    def iter_entities(self, raw_xml: str) -> Iterator[ServiceProviderMetadata]:
+        """Yield every SP entity of a metadata document, also of an aggregate (federation)
+        EntitiesDescriptor. With a trust certificate the document must be signed by it.
+
+        Entities authentik cannot import (e.g. no ACS with a supported binding) are skipped
+        instead of aborting the whole document."""
+        self._require_trust()
+        root = lxml_from_string(raw_xml.encode())
+        if root.tag != f"{{{NS_SAML_METADATA}}}EntitiesDescriptor":
+            self._check_entity_signature(root)
+            yield self._parse_entity(root, prefer_default=True)
+            return
+        if self.signing_certificate is not None:
+            if not root.xpath("./ds:Signature", namespaces=NS_MAP):
+                raise ValueError("Metadata is not signed, but a trust certificate is required")
+            self.check_signature(root, self.signing_certificate)
+        for entity in root.iter(f"{{{NS_SAML_METADATA}}}EntityDescriptor"):
+            if entity.find(f"{{{NS_SAML_METADATA}}}SPSSODescriptor") is None:
+                continue
+            try:
+                # The aggregate's signature covers the entities; an entity's own signature
+                # is checked against its advertised certificate.
+                if self.signing_certificate is None:
+                    self._check_entity_signature(entity)
+                yield self._parse_entity(entity, prefer_default=True)
+            except (ValueError, KeyError) as exc:
+                LOGGER.warning(
+                    "Skipping SP entity that cannot be parsed",
+                    entity_id=entity.attrib.get("entityID"),
+                    error=str(exc),
+                )
+
+    def _parse_entity(
+        self, root: etree.Element, *, prefer_default: bool = False
+    ) -> ServiceProviderMetadata:
+        """Parse one SP EntityDescriptor. Signatures are checked by the caller."""
 
         def _dedupe_keep_order(items: list[str]) -> list[str]:
             seen: set[str] = set()
@@ -282,8 +426,6 @@ class ServiceProviderMetadataParser:
                 seen.add(s)
                 out.append(s)
             return out
-
-        root = lxml_from_string(raw_xml.encode())
 
         entity_id = root.attrib["entityID"]
         sp_sso_descriptors = root.findall(f"{{{NS_SAML_METADATA}}}SPSSODescriptor")
@@ -322,16 +464,6 @@ class ServiceProviderMetadataParser:
             self.get_keydescriptor_cert_pems(root, use="encryption")
         )
 
-        # With a trust certificate the metadata must be signed by it. Without one, a signature
-        # that is present is checked against the certificate the metadata advertises .
-        if self.signing_certificate is not None:
-            if not root.xpath("/md:EntityDescriptor/ds:Signature", namespaces=NS_MAP):
-                raise ValueError("Metadata is not signed, but a trust certificate is required")
-            self.check_signature(root, self.signing_certificate)
-        else:
-            signing_keypair = self.get_signing_cert(root)
-            if signing_keypair:
-                self.check_signature(root, signing_keypair)
         encryption_algorithm = self.get_encryption_algorithm(root)
 
         # Use the first NameIDFormat we support, formats we don't know are skipped
@@ -344,7 +476,9 @@ class ServiceProviderMetadataParser:
 
         # Parse SingleLogoutService (not always present)
         sls_services = descriptor.findall(f"{{{NS_SAML_METADATA}}}SingleLogoutService")
-        sls_binding, sls_location = self.select_endpoint(sls_services)
+        sls_binding, sls_location = self.select_endpoint(
+            sls_services, prefer_default=prefer_default
+        )
 
         return ServiceProviderMetadata(
             entity_id=entity_id,
@@ -358,4 +492,5 @@ class ServiceProviderMetadataParser:
             sls_location=sls_location,
             signing_cert_pems=signing_pems or None,
             encryption_cert_pems=encryption_pems or None,
+            display_name=pick_display_name(root),
         )
