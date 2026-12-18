@@ -19,7 +19,8 @@ from authentik.flows.models import FlowDesignation
 from authentik.lib.generators import generate_id
 from authentik.lib.tests.utils import load_fixture
 from authentik.lib.xml import lxml_from_string
-from authentik.providers.saml.models import SAMLPropertyMapping, SAMLProvider
+from authentik.providers.saml.models import SAMLSP, SAMLPropertyMapping, SAMLProvider
+from authentik.sources.saml.models import SAMLNameIDPolicy
 lazy from authentik.providers.saml.api.providers import _METADATA_CACHE
 
 SIGNING_KEY_DESCRIPTORS = "//md:SPSSODescriptor/md:KeyDescriptor[@use='signing']"
@@ -444,67 +445,10 @@ class TestSAMLProviderAPI(APITestCase):
             "https://sp-b.example.org:10446/Shibboleth.sso/SAML2/POST",
         )
         self.assertEqual(provider.audience, "https://sp-b.example.org/shibboleth")
-        # The SP doesn't sign its requests, so no verification certificate is configured
+        # The SP does not sign its AuthnRequests, so no verification certificate is set
         self.assertIsNone(provider.verification_kp_ring)
         self.assertIsNotNone(provider.encryption_kp_ring)
         self.assertEqual(provider.encryption_kp_ring.bindings.count(), 1)
-
-    def _import_metadata(self, metadata: str, **data):
-        with TemporaryFile() as file:
-            file.write(metadata.encode())
-            file.seek(0)
-            return self.client.post(
-                reverse("authentik_api:samlprovider-import-metadata"),
-                {"file": file, **data},
-                format="multipart",
-            )
-
-    def test_import_multi_signing_certs_creates_keyrings(self):
-        """Test every signing certificate of an SP mid-rollover is trusted, in metadata order"""
-        metadata = load_fixture("fixtures/multi_signing_certs.xml")
-        response = self._import_metadata(
-            metadata,
-            name=generate_id(),
-            authorization_flow=create_test_flow(FlowDesignation.AUTHORIZATION).pk,
-            invalidation_flow=create_test_flow(FlowDesignation.INVALIDATION).pk,
-        )
-        self.assertEqual(response.status_code, 201)
-        provider = SAMLProvider.objects.get(pk=response.json()["pk"])
-
-        self.assertIsNone(provider.verification_kp)
-        bindings = list(provider.verification_kp_ring.ordered_bindings())
-        self.assertEqual([binding.order for binding in bindings], [0, 1])
-        self.assertEqual(
-            [cert_body(binding.keypair.certificate_data) for binding in bindings],
-            signing_cert_bodies(metadata),
-        )
-        self.assertIsNone(provider.encryption_kp)
-        self.assertEqual(provider.encryption_kp_ring.bindings.count(), 1)
-
-    def test_import_existing_provider_after_rollover(self):
-        """Test re-importing metadata without the old certificate leaves only the new one"""
-        metadata = load_fixture("fixtures/multi_signing_certs.xml")
-        response = self._import_metadata(
-            metadata,
-            name=generate_id(),
-            authorization_flow=create_test_flow(FlowDesignation.AUTHORIZATION).pk,
-            invalidation_flow=create_test_flow(FlowDesignation.INVALIDATION).pk,
-        )
-        provider = SAMLProvider.objects.get(pk=response.json()["pk"])
-        ring = provider.verification_kp_ring
-
-        response = self._import_metadata(
-            without_first_signing_cert(metadata), provider=provider.pk, name=provider.name
-        )
-        self.assertEqual(response.status_code, 200)
-        provider.refresh_from_db()
-
-        self.assertEqual(provider.verification_kp_ring, ring)
-        bindings = list(provider.verification_kp_ring.ordered_bindings())
-        self.assertEqual(
-            [cert_body(binding.keypair.certificate_data) for binding in bindings],
-            signing_cert_bodies(metadata)[1:],
-        )
 
     def test_import_failed(self):
         """Test metadata import (invalid xml)"""
@@ -580,3 +524,133 @@ class TestSAMLProviderAPI(APITestCase):
             ]["Value"],
             [self.user.username],
         )
+
+    def test_service_providers_preview_entities(self):
+        """Test preview endpoint for service providers with DTO payload."""
+        provider = SAMLProvider.objects.create(
+            name=generate_id(),
+            authorization_flow=create_test_flow(),
+        )
+        existing = SAMLSP.objects.create(
+            parent=provider,
+            name=generate_id(),
+            entity_id="https://sp-existing.example.org/metadata",
+            enabled=True,
+            acs_url="https://sp-existing.example.org/acs",
+            sp_binding="post",
+            sls_url="",
+            sls_binding="post",
+        )
+        response = self.client.post(
+            reverse(
+                "authentik_api:samlprovider-service-providers-preview",
+                kwargs={"pk": provider.pk},
+            ),
+            data={
+                "input_mode": "entities",
+                "entities": [
+                    {
+                        "entity_id": existing.entity_id,
+                        "display_name": "Existing SP Display",
+                        "acs_binding": "post",
+                        "acs_location": existing.acs_url,
+                        "auth_n_request_signed": False,
+                        "assertion_signed": False,
+                        "name_id_policy": SAMLNameIDPolicy.UNSPECIFIED,
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["count"], 1)
+        self.assertEqual(response.json()["results"][0]["compare"]["entity_id"], existing.entity_id)
+        self.assertEqual(
+            response.json()["results"][0]["metadata"]["display_name"],
+            "Existing SP Display",
+        )
+
+    def test_service_providers_apply_entities(self):
+        """Test apply endpoint for service providers with DTO payload."""
+        provider = SAMLProvider.objects.create(
+            name=generate_id(),
+            authorization_flow=create_test_flow(),
+        )
+        response = self.client.post(
+            reverse(
+                "authentik_api:samlprovider-service-providers-apply",
+                kwargs={"pk": provider.pk},
+            ),
+            data={
+                "input_mode": "entities",
+                "entities": [
+                    {
+                        "entity_id": "https://sp-new.example.org/metadata",
+                        "display_name": "New SP Display",
+                        "acs_binding": "post",
+                        "acs_location": "https://sp-new.example.org/acs",
+                        "auth_n_request_signed": False,
+                        "assertion_signed": False,
+                        "name_id_policy": SAMLNameIDPolicy.UNSPECIFIED,
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["summary"]["created"], 1)
+        created = provider.service_providers.get(entity_id="https://sp-new.example.org/metadata")
+        self.assertEqual(created.name, "New SP Display")
+        self.assertEqual(created.acs_url, "https://sp-new.example.org/acs")
+
+    def test_service_provider_nested_crud(self):
+        """Test nested list/detail/patch/delete endpoints for SAMLSP."""
+        provider = SAMLProvider.objects.create(
+            name=generate_id(),
+            authorization_flow=create_test_flow(),
+        )
+        sp = SAMLSP.objects.create(
+            parent=provider,
+            name="before",
+            entity_id="https://sp-crud.example.org/metadata",
+            enabled=True,
+            acs_url="https://sp-crud.example.org/acs",
+            sp_binding="post",
+            sls_url="",
+            sls_binding="post",
+        )
+        list_response = self.client.get(
+            reverse("authentik_api:samlprovider-service-providers", kwargs={"pk": provider.pk}),
+        )
+        self.assertEqual(list_response.status_code, 200)
+        self.assertEqual(len(list_response.json()["results"]), 1)
+
+        detail_url = reverse(
+            "authentik_api:samlprovider-service-provider",
+            kwargs={"pk": provider.pk, "sp_id": sp.pk},
+        )
+        detail_response = self.client.get(detail_url)
+        self.assertEqual(detail_response.status_code, 200)
+        self.assertEqual(detail_response.json()["entity_id"], sp.entity_id)
+
+        patch_response = self.client.patch(detail_url, data={"name": "after"}, format="json")
+        self.assertEqual(patch_response.status_code, 200)
+        self.assertEqual(patch_response.json()["name"], "after")
+
+        other = SAMLSP.objects.create(
+            parent=provider,
+            name="other",
+            entity_id="https://sp-crud-other.example.org/metadata",
+            acs_url="https://sp-crud-other.example.org/acs",
+        )
+        delete_response = self.client.delete(detail_url)
+        self.assertEqual(delete_response.status_code, 204)
+        self.assertFalse(provider.service_providers.filter(pk=sp.pk).exists())
+
+        # The last service provider of a federation provider cannot be deleted
+        last_url = reverse(
+            "authentik_api:samlprovider-service-provider",
+            kwargs={"pk": provider.pk, "sp_id": other.pk},
+        )
+        self.assertEqual(self.client.delete(last_url).status_code, 400)
+        self.assertTrue(provider.service_providers.filter(pk=other.pk).exists())

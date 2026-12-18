@@ -19,6 +19,11 @@ from authentik.providers.saml.models import (
 )
 from authentik.providers.saml.native_logout import NativeLogoutStageView
 from authentik.providers.saml.processors.logout_request import LogoutRequestProcessor
+from authentik.providers.saml.resolve import (
+    q_session_has_logout_target,
+    q_session_post_logout,
+    session_logout_target,
+)
 from authentik.providers.saml.tasks import send_saml_logout_request
 from authentik.providers.saml.views.flows import (
     PLAN_CONTEXT_SAML_LOGOUT_IFRAME_SESSIONS,
@@ -54,8 +59,8 @@ def handle_saml_iframe_pre_user_logout(
             user=user,
             provider__logout_method=SAMLLogoutMethods.FRONTCHANNEL_IFRAME,
         )
-        .exclude(provider__sls_url="")
-        .select_related("provider")
+        .filter(q_session_has_logout_target())
+        .select_related("provider", "federated_sp__sp")
     )
 
     if not iframe_saml_sessions.exists():
@@ -72,11 +77,14 @@ def handle_saml_iframe_pre_user_logout(
     executor.plan.context[PLAN_CONTEXT_SAML_RELAY_STATE] = relay_state
 
     for session in iframe_saml_sessions:
+        target = session_logout_target(session)
+        if target is None:
+            continue
         try:
             processor = LogoutRequestProcessor(
                 provider=session.provider,
                 user=None,  # User context not needed for logout URL generation
-                destination=session.provider.sls_url,
+                destination=target.sls_url,
                 name_id=session.name_id,
                 name_id_format=session.name_id_format,
                 session_index=session.session_index,
@@ -84,10 +92,10 @@ def handle_saml_iframe_pre_user_logout(
                 issuer=session.issuer,
             )
 
-            if session.provider.sls_binding == SAMLBindings.POST:
+            if target.sls_binding == SAMLBindings.POST:
                 form_data = processor.get_post_form_data()
                 logout_data = {
-                    "url": session.provider.sls_url,
+                    "url": target.sls_url,
                     "saml_request": form_data["SAMLRequest"],
                     "provider_name": session.provider.name,
                     "binding": SAMLBindings.POST,
@@ -143,8 +151,8 @@ def handle_flow_pre_user_logout(
             user=user,
             provider__logout_method=SAMLLogoutMethods.FRONTCHANNEL_NATIVE,
         )
-        .exclude(provider__sls_url="")
-        .select_related("provider")
+        .filter(q_session_has_logout_target())
+        .select_related("provider", "federated_sp__sp")
     )
 
     if not native_saml_sessions.exists():
@@ -161,11 +169,14 @@ def handle_flow_pre_user_logout(
     executor.plan.context[PLAN_CONTEXT_SAML_RELAY_STATE] = relay_state
 
     for session in native_saml_sessions:
+        target = session_logout_target(session)
+        if target is None:
+            continue
         try:
             processor = LogoutRequestProcessor(
                 provider=session.provider,
                 user=None,  # User is already logged out
-                destination=session.provider.sls_url,
+                destination=target.sls_url,
                 name_id=session.name_id,
                 name_id_format=session.name_id_format,
                 session_index=session.session_index,
@@ -173,10 +184,10 @@ def handle_flow_pre_user_logout(
                 issuer=session.issuer,
             )
 
-            if session.provider.sls_binding == SAMLBindings.POST:
+            if target.sls_binding == SAMLBindings.POST:
                 form_data = processor.get_post_form_data()
                 logout_data = {
-                    "post_url": session.provider.sls_url,
+                    "post_url": target.sls_url,
                     "saml_request": form_data["SAMLRequest"],
                     "saml_relay_state": form_data["RelayState"],
                     "provider_name": session.provider.name,
@@ -212,10 +223,10 @@ def user_session_deleted_saml_logout(sender, instance: AuthenticatedSession, **_
         SAMLSession.objects.filter(
             session=instance,
             provider__logout_method=SAMLLogoutMethods.BACKCHANNEL,
-            provider__sls_binding=SAMLBindings.POST,
         )
-        .exclude(provider__sls_url="")
-        .select_related("provider", "user")
+        .filter(q_session_post_logout())
+        .filter(q_session_has_logout_target())
+        .select_related("provider", "user", "federated_sp__sp")
     )
 
     for saml_session in backchannel_saml_sessions:
@@ -228,7 +239,7 @@ def user_session_deleted_saml_logout(sender, instance: AuthenticatedSession, **_
 
         send_saml_logout_request.send(
             provider_pk=saml_session.provider.pk,
-            sls_url=saml_session.provider.sls_url,
+            sls_url=session_logout_target(saml_session).sls_url,
             name_id=saml_session.name_id,
             name_id_format=saml_session.name_id_format,
             session_index=saml_session.session_index,
@@ -246,10 +257,10 @@ def user_deactivated_saml_logout(sender, instance: User, **kwargs):
         SAMLSession.objects.filter(
             user=instance,
             provider__logout_method=SAMLLogoutMethods.BACKCHANNEL,
-            provider__sls_binding=SAMLBindings.POST,
         )
-        .exclude(provider__sls_url="")
-        .select_related("provider")
+        .filter(q_session_post_logout())
+        .filter(q_session_has_logout_target())
+        .select_related("provider", "federated_sp__sp")
     )
 
     for saml_session in backchannel_saml_sessions:
@@ -262,7 +273,7 @@ def user_deactivated_saml_logout(sender, instance: User, **kwargs):
 
         send_saml_logout_request.send(
             provider_pk=saml_session.provider.pk,
-            sls_url=saml_session.provider.sls_url,
+            sls_url=session_logout_target(saml_session).sls_url,
             name_id=saml_session.name_id,
             name_id_format=saml_session.name_id_format,
             session_index=saml_session.session_index,

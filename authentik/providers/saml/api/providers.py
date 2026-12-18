@@ -1,14 +1,17 @@
 """SAMLProvider API Views"""
 
+import gzip
 from collections import OrderedDict
 from copy import copy
 from hashlib import sha256
 from http import HTTPStatus
 from json import dumps
 from threading import Lock
+from uuid import UUID
 from xml.etree.ElementTree import ParseError  # nosec
 
 from defusedxml.ElementTree import fromstring
+from django.db import transaction
 from django.http import HttpRequest
 from django.http.response import Http404, HttpResponse, HttpResponseBase, HttpResponseNotModified
 from django.shortcuts import get_object_or_404
@@ -19,7 +22,16 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from guardian.shortcuts import get_objects_for_user
 from rest_framework.decorators import action
-from rest_framework.fields import BooleanField, CharField, FileField, SerializerMethodField
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.fields import (
+    BooleanField,
+    CharField,
+    ChoiceField,
+    FileField,
+    IntegerField,
+    ListField,
+    SerializerMethodField,
+)
 from rest_framework.parsers import MultiPartParser
 from rest_framework.permissions import AllowAny
 from rest_framework.renderers import BaseRenderer, JSONRenderer
@@ -30,6 +42,8 @@ from rest_framework.viewsets import ModelViewSet
 from structlog.stdlib import get_logger
 
 from authentik import authentik_build_hash, authentik_version
+from authentik.admin.files.manager import get_file_manager
+from authentik.admin.files.usage import FileApiUsage
 from authentik.api.validation import validate
 from authentik.common.saml.constants import (
     DEFAULT_ISSUER,
@@ -39,21 +53,28 @@ from authentik.common.saml.constants import (
 from authentik.common.saml.metadata import MetadataFetchError, fetch_metadata
 from authentik.core.api.providers import ProviderSerializer
 from authentik.core.api.used_by import UsedByMixin
-from authentik.core.api.utils import PassiveSerializer, PropertyMappingPreviewSerializer
+from authentik.core.api.utils import (
+    ModelSerializer,
+    PassiveSerializer,
+    PropertyMappingPreviewSerializer,
+)
 from authentik.core.models import Provider
 from authentik.crypto.models import CertificateKeyPair, delete_rings, detached_ring_pks
 from authentik.crypto.validators import XML_SIGNING_KEY_TYPES, KeyTypeValidator
 from authentik.flows.models import Flow, FlowDesignation
 from authentik.lib.models import DomainlessURLValidator
-from authentik.providers.saml.models import SAMLLogoutMethods, SAMLProvider
+from authentik.providers.saml.models import SAMLSP, SAMLBindings, SAMLLogoutMethods, SAMLProvider
 from authentik.providers.saml.processors.assertion import AssertionProcessor
 from authentik.providers.saml.processors.authn_request_parser import AuthNRequest
 from authentik.providers.saml.processors.metadata import MetadataProcessor
 from authentik.providers.saml.processors.metadata_parser import (
+    APPLY_POLICY_FORCE,
+    APPLY_POLICY_IF_NOT_DEVIATED,
     ServiceProviderMetadata,
     ServiceProviderMetadataParser,
 )
 from authentik.rbac.decorators import permission_required
+from authentik.sources.saml.models import SAMLNameIDPolicy
 
 LOGGER = get_logger()
 
@@ -89,9 +110,7 @@ def metadata_cache_digest(
     normalized_binding = (
         ""
         if not force_binding
-        else force_binding
-        if force_binding in SAML_BINDINGS_SUPPORTED
-        else "__other__"
+        else force_binding if force_binding in SAML_BINDINGS_SUPPORTED else "__other__"
     )
     signing_kp = provider.signing_kp
     signing_fields = (
@@ -148,6 +167,8 @@ class SAMLProviderSerializer(ProviderSerializer):
 
     # Required only without a metadata URL, see validate(): with one, the ACS URL comes from the
     # metadata.
+    is_federation = BooleanField(read_only=True)
+
     acs_url = CharField(
         required=False,
         allow_blank=True,
@@ -334,15 +355,26 @@ class SAMLProviderSerializer(ProviderSerializer):
             raise ValidationError({"metadata_url": _("Failed to parse metadata.")}) from None
 
     def validate(self, attrs: dict):
-        effective_url = attrs.get(
-            "metadata_url", self.instance.metadata_url if self.instance else ""
-        )
-        if (
-            not effective_url
-            and not attrs.get("acs_url")
-            and not (self.instance and self.instance.acs_url)
-        ):
-            raise ValidationError({"acs_url": _("This field is required.")})
+        if self.instance is not None and self.instance.service_providers.exists():
+            # A federation provider serves its nested SPs and has no settings of its own
+            if attrs.get("acs_url") or attrs.get("metadata_url"):
+                raise ValidationError(
+                    {
+                        "acs_url": _(
+                            "A federation provider cannot have its own ACS URL or metadata URL."
+                        )
+                    }
+                )
+        else:
+            effective_url = attrs.get(
+                "metadata_url", self.instance.metadata_url if self.instance else ""
+            )
+            if (
+                not effective_url
+                and not attrs.get("acs_url")
+                and not (self.instance and self.instance.acs_url)
+            ):
+                raise ValidationError({"acs_url": _("This field is required.")})
 
         metadata_url = attrs.get("metadata_url", "")
         previous_url = self.instance.metadata_url if self.instance else ""
@@ -404,6 +436,7 @@ class SAMLProviderSerializer(ProviderSerializer):
     class Meta:
         model = SAMLProvider
         fields = ProviderSerializer.Meta.fields + [
+            "is_federation",
             "acs_url",
             "sls_url",
             "metadata_url",
@@ -463,6 +496,25 @@ class SAMLMetadataSerializer(PassiveSerializer):
     download_url = CharField(required=False, allow_null=True)
 
 
+class SAMLProviderFederationSerializer(PassiveSerializer):
+    """Create a federation provider from a metadata aggregate"""
+
+    name = CharField(required=True, allow_blank=False)
+    authorization_flow = PrimaryKeyRelatedField(
+        queryset=Flow.objects.filter(designation=FlowDesignation.AUTHORIZATION),
+    )
+    invalidation_flow = PrimaryKeyRelatedField(
+        queryset=Flow.objects.filter(designation=FlowDesignation.INVALIDATION),
+    )
+    file_ref = CharField(required=True, allow_blank=False)
+    signing_certificate = PrimaryKeyRelatedField(
+        queryset=CertificateKeyPair.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+    create_missing_rings = BooleanField(required=False, default=True)
+
+
 class SAMLProviderImportSerializer(PassiveSerializer):
     """Import saml provider from XML Metadata"""
 
@@ -510,6 +562,198 @@ class SAMLProviderImportSerializer(PassiveSerializer):
         if missing:
             raise ValidationError(missing)
         return attrs
+
+
+class SAMLSPSerializer(ModelSerializer):
+    """Serializer for nested SAML service provider entities."""
+
+    class Meta:
+        model = SAMLSP
+        fields = [
+            "pk",
+            "uuid",
+            "name",
+            "entity_id",
+            "enabled",
+            "acs_url",
+            "sp_binding",
+            "sls_url",
+            "sls_binding",
+            "authn_requests_signed",
+            "want_assertions_signed",
+            "name_id_policy",
+            "verification_kp",
+            "signing_kp",
+            "encryption_kp",
+            "verification_kp_ring",
+            "signing_kp_ring",
+            "encryption_kp_ring",
+            "verification_kp_override",
+            "signing_kp_override",
+            "encryption_kp_override",
+            "freeze_verification_kp",
+            "freeze_signing_kp",
+            "freeze_encryption_kp",
+            "local_override_set",
+            "property_mappings_override",
+            "property_mappings",
+            "metadata_snapshot",
+            "metadata_last_import",
+            "metadata_hash",
+            "created",
+            "last_updated",
+        ]
+        read_only_fields = [
+            "pk",
+            "uuid",
+            "metadata_snapshot",
+            "metadata_last_import",
+            "metadata_hash",
+            "created",
+            "last_updated",
+        ]
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        # Only check when this write touches the override or its mappings, so unrelated edits
+        # of an entry aren't blocked by an earlier invalid state
+        if "property_mappings_override" not in attrs and "property_mappings" not in attrs:
+            return attrs
+        override = attrs.get(
+            "property_mappings_override",
+            getattr(self.instance, "property_mappings_override", False),
+        )
+        if "property_mappings" in attrs:
+            mappings = attrs["property_mappings"]
+        elif self.instance is not None:
+            mappings = list(self.instance.property_mappings.all())
+        else:
+            mappings = []
+        if override and not mappings:
+            raise ValidationError(
+                {
+                    "property_mappings": _(
+                        "Select at least one property mapping when the property mappings "
+                        "override is enabled."
+                    )
+                }
+            )
+        return attrs
+
+
+class SAMLSPDTOSerializer(PassiveSerializer):
+    """Serializer for SP DTO payloads used by preview/apply."""
+
+    entity_id = CharField(required=True, allow_blank=False)
+    display_name = CharField(required=False, allow_blank=True, allow_null=True)
+    acs_binding = ChoiceField(choices=[SAMLBindings.POST, SAMLBindings.REDIRECT], required=True)
+    acs_location = CharField(required=True, allow_blank=False)
+    auth_n_request_signed = BooleanField(required=False, default=False)
+    assertion_signed = BooleanField(required=False, default=False)
+    name_id_policy = ChoiceField(
+        choices=[choice for choice, _ in SAMLNameIDPolicy.choices],
+        required=False,
+        default=SAMLNameIDPolicy.UNSPECIFIED,
+    )
+    sls_binding = ChoiceField(
+        choices=[SAMLBindings.POST, SAMLBindings.REDIRECT],
+        required=False,
+        allow_null=True,
+    )
+    sls_location = CharField(required=False, allow_blank=True, allow_null=True)
+    signing_cert_pems = ListField(child=CharField(), required=False, allow_empty=True)
+    encryption_cert_pems = ListField(child=CharField(), required=False, allow_empty=True)
+
+
+class SAMLSPPreviewSerializer(PassiveSerializer):
+    """Preview request for provider service-providers."""
+
+    input_mode = ChoiceField(choices=["file", "entities"], required=False, default="file")
+    file_ref = CharField(required=False, allow_blank=False)
+    signing_certificate = PrimaryKeyRelatedField(
+        queryset=CertificateKeyPair.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+    entity_ids = ListField(child=CharField(), required=False, allow_empty=False)
+    entities = SAMLSPDTOSerializer(many=True, required=False)
+
+    def validate(self, attrs: dict):
+        mode = attrs.get("input_mode", "file")
+        if mode == "file" and not attrs.get("file_ref"):
+            raise ValidationError({"file_ref": "This field is required when input_mode='file'."})
+        if mode == "entities" and not attrs.get("entities"):
+            raise ValidationError(
+                {"entities": "This field is required when input_mode='entities'."}
+            )
+        return attrs
+
+
+class SAMLSPApplySerializer(SAMLSPPreviewSerializer):
+    """Apply request for provider service-providers."""
+
+    apply_policy = ChoiceField(
+        choices=[APPLY_POLICY_FORCE, APPLY_POLICY_IF_NOT_DEVIATED],
+        required=False,
+        default=APPLY_POLICY_IF_NOT_DEVIATED,
+    )
+    create_missing_rings = BooleanField(required=False, default=True)
+
+
+class SAMLSPCompareSerializer(PassiveSerializer):
+    """Compare result for one SP entity."""
+
+    entity_id = CharField(required=True, allow_blank=False)
+    exists = BooleanField(required=True)
+    runtime_changed = BooleanField(required=True)
+    cert_changed = BooleanField(required=True)
+    runtime_deviated = BooleanField(required=True)
+    cert_deviated = BooleanField(required=True)
+    runtime_diff_fields = ListField(child=CharField(), required=False, allow_empty=True)
+    cert_diff_fields = ListField(child=CharField(), required=False, allow_empty=True)
+    runtime_locked = BooleanField(required=True)
+    cert_locked = BooleanField(required=True)
+    target_pk = IntegerField(required=False, allow_null=True)
+
+
+class SAMLSPPreviewItemSerializer(PassiveSerializer):
+    """Preview payload item for one SP entity."""
+
+    metadata = SAMLSPDTOSerializer(required=True)
+    compare = SAMLSPCompareSerializer(required=True)
+
+
+class SAMLSPPreviewResponseSerializer(PassiveSerializer):
+    """Preview response payload for SP entities."""
+
+    count = IntegerField(required=True)
+    results = SAMLSPPreviewItemSerializer(many=True, required=True)
+
+
+class SAMLSPApplyResultSerializer(PassiveSerializer):
+    """Apply result payload for one SP entity."""
+
+    entity_id = CharField(required=True, allow_blank=False)
+    status = CharField(required=True, allow_blank=False)
+    reason = CharField(required=False, allow_blank=True, allow_null=True)
+    object_pk = IntegerField(required=False, allow_null=True)
+    compare = SAMLSPCompareSerializer(required=False, allow_null=True)
+
+
+class SAMLSPApplySummarySerializer(PassiveSerializer):
+    """Apply summary payload for SP entities."""
+
+    created = IntegerField(required=True)
+    updated = IntegerField(required=True)
+    skipped = IntegerField(required=True)
+
+
+class SAMLSPApplyResponseSerializer(PassiveSerializer):
+    """Apply response payload for SP entities."""
+
+    count = IntegerField(required=True)
+    summary = SAMLSPApplySummarySerializer(required=True)
+    results = SAMLSPApplyResultSerializer(many=True, required=True)
 
 
 class SAMLProviderViewSet(UsedByMixin, ModelViewSet):
@@ -646,6 +890,11 @@ class SAMLProviderViewSet(UsedByMixin, ModelViewSet):
             create_missing_rings: bool = body.validated_data.get("create_missing_rings", True)
 
             if target is not None:
+                if not (
+                    request.user.has_perm("authentik_providers_saml.change_samlprovider")
+                    or request.user.has_perm("authentik_providers_saml.change_samlprovider", target)
+                ):
+                    raise PermissionDenied()
                 if target.name != name:
                     target.name = name
                     target.save(update_fields=["name"])
@@ -715,3 +964,293 @@ class SAMLProviderViewSet(UsedByMixin, ModelViewSet):
             instance={"preview": {"attributes": data, "nameID": name_id.text}}
         )
         return Response(serializer.data)
+
+    def _read_file_ref(self, file_ref: str) -> str:
+        """Read XML text from admin/files, transparently handling gzip."""
+        manager = get_file_manager(FileApiUsage.SAML_METADATA)
+        try:
+            with manager.open_file_stream(file_ref, "rb") as stream:
+                raw = stream.read()
+        except FileNotFoundError:
+            raise ValidationError({"file_ref": "File not found."}) from None
+
+        if raw.startswith(b"\x1f\x8b") or file_ref.endswith(".gz"):
+            try:
+                raw = gzip.decompress(raw)
+            except OSError:
+                raise ValidationError({"file_ref": "Invalid gzip payload."}) from None
+
+        for encoding in ("utf-8", "utf-8-sig"):
+            try:
+                return raw.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+        raise ValidationError({"file_ref": "Metadata file is not valid UTF-8 XML text."})
+
+    def _dto_to_metadata(self, dto: dict) -> ServiceProviderMetadata:
+        """Convert validated DTO dictionary to ServiceProviderMetadata."""
+        return ServiceProviderMetadata(
+            entity_id=dto["entity_id"],
+            display_name=dto.get("display_name"),
+            acs_binding=dto["acs_binding"],
+            acs_location=dto["acs_location"],
+            auth_n_request_signed=bool(dto.get("auth_n_request_signed", False)),
+            assertion_signed=bool(dto.get("assertion_signed", False)),
+            name_id_policy=dto.get("name_id_policy", SAMLNameIDPolicy.UNSPECIFIED),
+            signing_cert_pems=dto.get("signing_cert_pems") or [],
+            encryption_cert_pems=dto.get("encryption_cert_pems") or [],
+            sls_binding=dto.get("sls_binding"),
+            sls_location=dto.get("sls_location"),
+        )
+
+    def _metadata_to_dict(self, metadata: ServiceProviderMetadata) -> dict:
+        """Serialize metadata DTO for preview responses."""
+        return {
+            "entity_id": metadata.entity_id,
+            "display_name": metadata.display_name,
+            "acs_binding": metadata.acs_binding,
+            "acs_location": metadata.acs_location,
+            "auth_n_request_signed": metadata.auth_n_request_signed,
+            "assertion_signed": metadata.assertion_signed,
+            "name_id_policy": metadata.name_id_policy,
+            "sls_binding": metadata.sls_binding,
+            "sls_location": metadata.sls_location,
+            "signing_cert_pems": metadata.signing_cert_pems or [],
+            "encryption_cert_pems": metadata.encryption_cert_pems or [],
+        }
+
+    def _compare_to_dict(self, compare) -> dict:
+        """Serialize compare result for API responses."""
+        return {
+            "entity_id": compare.entity_id,
+            "exists": compare.exists,
+            "runtime_changed": compare.runtime_changed,
+            "cert_changed": compare.cert_changed,
+            "runtime_deviated": compare.runtime_deviated,
+            "cert_deviated": compare.cert_deviated,
+            "runtime_diff_fields": compare.runtime_diff_fields,
+            "cert_diff_fields": compare.cert_diff_fields,
+            "runtime_locked": compare.runtime_locked,
+            "cert_locked": compare.cert_locked,
+            "target_pk": compare.target_pk,
+        }
+
+    def _apply_to_dict(self, result) -> dict:
+        """Serialize apply result for API responses."""
+        return {
+            "entity_id": result.entity_id,
+            "status": result.status,
+            "reason": result.reason,
+            "object_pk": result.object_pk,
+            "compare": (
+                self._compare_to_dict(result.compare) if result.compare is not None else None
+            ),
+        }
+
+    def _iter_sp_metadata(self, body: dict) -> list[ServiceProviderMetadata]:
+        """Resolve SP metadata DTOs from request body."""
+        mode = body.get("input_mode", "file")
+        if mode == "entities":
+            return [self._dto_to_metadata(entry) for entry in body.get("entities", [])]
+
+        parser = ServiceProviderMetadataParser(signing_certificate=body.get("signing_certificate"))
+        xml = self._read_file_ref(body["file_ref"])
+        try:
+            return list(parser.iter_entities(xml))
+        except ValueError as exc:
+            LOGGER.warning("Failed to parse SAML metadata", exc=exc)
+            raise ValidationError({"file_ref": _("Failed to parse metadata.")}) from None
+
+    def _require_federation(self, provider: SAMLProvider):
+        """Nested service providers belong only to a provider without settings of its own."""
+        if provider.acs_url or provider.metadata_url:
+            raise ValidationError(
+                _("Service providers can only be imported into a federation provider.")
+            )
+
+    def _get_sp(self, provider: SAMLProvider, sp_id: str) -> SAMLSP:
+        """Resolve nested SAMLSP by pk or uuid."""
+        qs = provider.service_providers.all()
+        if sp_id.isdigit():
+            return get_object_or_404(qs, pk=int(sp_id))
+        try:
+            return get_object_or_404(qs, uuid=UUID(sp_id))
+        except ValueError:
+            raise Http404 from None
+
+    @extend_schema(
+        request=SAMLProviderFederationSerializer,
+        responses={
+            201: SAMLProviderSerializer,
+            400: OpenApiResponse(description="Bad request"),
+        },
+    )
+    @action(detail=False, methods=["POST"], url_path="federation")
+    @validate(SAMLProviderFederationSerializer)
+    def create_federation(
+        self, request: Request, body: SAMLProviderFederationSerializer
+    ) -> Response:
+        """Create a federation provider with the service providers of a metadata aggregate."""
+        data = body.validated_data
+        entities = self._iter_sp_metadata(
+            {
+                "input_mode": "file",
+                "file_ref": data["file_ref"],
+                "signing_certificate": data.get("signing_certificate"),
+            }
+        )
+        if not entities:
+            raise ValidationError({"file_ref": _("The metadata contains no service providers.")})
+        with transaction.atomic():
+            provider = SAMLProvider.objects.create(
+                name=data["name"],
+                authorization_flow=data["authorization_flow"],
+                invalidation_flow=data["invalidation_flow"],
+                acs_url="",
+            )
+            for metadata in entities:
+                metadata.to_sp(
+                    provider,
+                    policy=APPLY_POLICY_FORCE,
+                    create_missing_rings=data["create_missing_rings"],
+                )
+        return Response(
+            SAMLProviderSerializer(provider, context={"request": request}).data, status=201
+        )
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="entity_id",
+                location=OpenApiParameter.QUERY,
+                type=OpenApiTypes.STR,
+                required=False,
+            )
+        ],
+        responses={200: SAMLSPSerializer(many=True)},
+    )
+    @action(detail=True, methods=["GET"], url_path="service-providers")
+    def service_providers(self, request: Request, pk: int) -> Response:
+        """List nested service providers for this SAML provider."""
+        provider = self.get_object()
+        qs = provider.service_providers.all().order_by("entity_id")
+        entity_id = request.query_params.get("entity_id")
+        if entity_id:
+            qs = qs.filter(entity_id=entity_id)
+        page = self.paginate_queryset(qs)
+        if page is not None:
+            serializer = SAMLSPSerializer(page, many=True, context={"request": request})
+            return self.get_paginated_response(serializer.data)
+        serializer = SAMLSPSerializer(qs, many=True, context={"request": request})
+        return Response(serializer.data)
+
+    @extend_schema(
+        methods=["GET"],
+        responses={200: SAMLSPSerializer(many=False)},
+    )
+    @extend_schema(
+        methods=["PATCH"],
+        request=SAMLSPSerializer(partial=True),
+        responses={200: SAMLSPSerializer(many=False)},
+    )
+    @extend_schema(
+        methods=["DELETE"],
+        responses={204: OpenApiResponse(description="No response body")},
+    )
+    @action(
+        detail=True,
+        methods=["GET", "PATCH", "DELETE"],
+        url_path=r"service-providers/(?P<sp_id>\d+|[0-9a-fA-F-]{36})",
+    )
+    def service_provider(self, request: Request, pk: int, sp_id: str) -> Response:
+        """Retrieve, update, or delete one nested service provider."""
+        provider = self.get_object()
+        sp = self._get_sp(provider, sp_id)
+        if request.method == "GET":
+            return Response(SAMLSPSerializer(sp, context={"request": request}).data)
+        if request.method == "PATCH":
+            serializer = SAMLSPSerializer(
+                sp,
+                data=request.data,
+                partial=True,
+                context={"request": request},
+            )
+            serializer.is_valid(raise_exception=True)
+            serializer.save()
+            return Response(serializer.data)
+
+        if not provider.acs_url and provider.service_providers.count() <= 1:
+            raise ValidationError(
+                _(
+                    "This is the last service provider of a federation provider. "
+                    "Delete the provider instead."
+                )
+            )
+        sp.delete()
+        return Response(status=204)
+
+    @extend_schema(
+        request=SAMLSPPreviewSerializer,
+        responses={200: SAMLSPPreviewResponseSerializer},
+    )
+    @action(detail=True, methods=["POST"], url_path="service-providers/preview")
+    @validate(SAMLSPPreviewSerializer)
+    def service_providers_preview(
+        self,
+        request: Request,
+        pk: int,
+        body: SAMLSPPreviewSerializer,
+    ) -> Response:
+        """Preview SP metadata reconciliation results."""
+        provider = self.get_object()
+        self._require_federation(provider)
+        entities = self._iter_sp_metadata(body.validated_data)
+        entity_ids = set(body.validated_data.get("entity_ids") or [])
+        if entity_ids:
+            entities = [entry for entry in entities if entry.entity_id in entity_ids]
+
+        results = []
+        for metadata in entities:
+            compare = metadata.compare_sp(provider)
+            results.append(
+                {
+                    "metadata": self._metadata_to_dict(metadata),
+                    "compare": self._compare_to_dict(compare),
+                }
+            )
+        return Response({"count": len(results), "results": results})
+
+    @extend_schema(
+        request=SAMLSPApplySerializer,
+        responses={200: SAMLSPApplyResponseSerializer},
+    )
+    @action(detail=True, methods=["POST"], url_path="service-providers/apply")
+    @validate(SAMLSPApplySerializer)
+    def service_providers_apply(
+        self,
+        request: Request,
+        pk: int,
+        body: SAMLSPApplySerializer,
+    ) -> Response:
+        """Apply SP metadata reconciliation results."""
+        provider = self.get_object()
+        self._require_federation(provider)
+        entities = self._iter_sp_metadata(body.validated_data)
+        entity_ids = set(body.validated_data.get("entity_ids") or [])
+        if entity_ids:
+            entities = [entry for entry in entities if entry.entity_id in entity_ids]
+
+        policy = body.validated_data.get("apply_policy", APPLY_POLICY_IF_NOT_DEVIATED)
+        create_missing_rings = body.validated_data.get("create_missing_rings", True)
+        results = []
+        summary = {"created": 0, "updated": 0, "skipped": 0}
+        for metadata in entities:
+            applied = metadata.to_sp(
+                provider,
+                policy=policy,
+                create_missing_rings=create_missing_rings,
+            )
+            if applied.status in summary:
+                summary[applied.status] += 1
+            results.append(self._apply_to_dict(applied))
+        return Response({"count": len(results), "summary": summary, "results": results})

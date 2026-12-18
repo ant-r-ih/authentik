@@ -1,3 +1,4 @@
+import "#components/ak-file-search-input";
 import "#components/ak-text-input";
 import "#components/ak-radio-input";
 import "#components/ak-switch-input";
@@ -46,6 +47,7 @@ import {
     SAMLBindingsEnum,
     SAMLNameIDPolicyEnum,
     SAMLProvider,
+    UsageEnum,
     ValidationError,
     CertificateKeyPair,
 } from "@goauthentik/api";
@@ -67,6 +69,12 @@ const serviceProviderBindingOptions: RadioOption<SAMLBindingsEnum>[] = [
 ];
 
 type KeyMode = "kp" | "ring";
+
+/**
+ * How the provider is configured. `federation` is a provider without an ACS URL of its own,
+ * whose service providers come from a metadata aggregate.
+ */
+export type ProviderConfigurationMode = "manual" | "metadata" | "file" | "federation";
 
 const keyModeOptions: RadioOption<KeyMode>[] = [
     { label: msg("Single keypair"), value: "kp", default: true },
@@ -156,10 +164,111 @@ export interface SAMLProviderFormProps {
     setEncryptionKeyMode?: (ev: Event) => void;
     /** Bumped to re-create the key mode radios, so they go back to the current mode. */
     keyModeRevision?: number;
-    configurationMode?: "manual" | "metadata" | "file";
+    configurationMode?: ProviderConfigurationMode;
     setConfigurationMode?: (ev: Event) => void;
-    /** Modes offered in the toggle. The application wizard has no way to submit a file. */
-    allowedModes?: ("manual" | "metadata" | "file")[];
+    /**
+     * Modes offered in the toggle. The application wizard has no way to submit a file, nor
+     * to create a federation.
+     */
+    allowedModes?: ProviderConfigurationMode[];
+}
+
+/**
+ * The configuration mode toggle. A federation stays a federation, and an existing single
+ * provider cannot become one, so the modes that do not apply are shown disabled.
+ */
+function renderModeToggle(
+    provider: Partial<SAMLProvider>,
+    configurationMode: ProviderConfigurationMode,
+    allowedModes: ProviderConfigurationMode[],
+    setConfigurationMode?: (ev: Event) => void,
+): TemplateResult {
+    const creating = provider.pk === undefined;
+    const isFederation = !!provider.isFederation;
+
+    const labels: Record<ProviderConfigurationMode, string> = {
+        manual: msg("Manual configuration"),
+        metadata: msg("Metadata URL"),
+        file: msg("Metadata file"),
+        federation: msg("Federation metadata"),
+    };
+
+    const disabled = (mode: ProviderConfigurationMode) =>
+        isFederation ? mode !== "federation" : mode === "federation" && !creating;
+
+    return html`<ak-toggle-group value=${configurationMode} @ak-toggle=${setConfigurationMode}>
+        ${allowedModes.map(
+            (mode) =>
+                html`<option value=${mode} ?disabled=${disabled(mode)}>${labels[mode]}</option>`,
+        )}
+    </ak-toggle-group>`;
+}
+
+/**
+ * Creating a federation takes only what the federation endpoint accepts: the provider is
+ * created and the aggregate imported in one step.
+ */
+function renderFederationCreateForm(
+    provider: Partial<SAMLProvider>,
+    errors: ValidationError,
+    allowedModes: ProviderConfigurationMode[],
+    setConfigurationMode?: (ev: Event) => void,
+): TemplateResult {
+    return html`<ak-text-input
+            name="name"
+            value=${ifDefined(provider.name)}
+            label=${msg("Name")}
+            required
+            .errorMessages=${errors.name}
+        ></ak-text-input>
+        ${AKAuthorizationFlowField({
+            value: provider.authorizationFlow,
+            errors: errors.authorizationFlow,
+        })}
+        ${AKInvalidationFlowField({ value: provider.invalidationFlow })}
+
+        <ak-form-group open label="${msg("Protocol settings")}">
+            <div class="pf-c-form">
+                <div class="pf-c-card pf-m-selectable pf-m-selected">
+                    <div class="pf-c-card__body">
+                        ${renderModeToggle(provider, "federation", allowedModes, setConfigurationMode)}
+                    </div>
+                    <div class="pf-c-card__footer">
+                        <div class="pf-c-form">
+                            <p class="pf-c-form__helper-text">
+                                ${msg(
+                                    "The provider is created with the service providers of the selected metadata aggregate. Its other settings can be changed after it is created.",
+                                )}
+                            </p>
+                            <ak-file-search-input
+                                name="fileRef"
+                                label=${msg("Aggregate metadata file")}
+                                .usage=${UsageEnum.SamlMetadata}
+                                required
+                                help=${msg("Metadata aggregate uploaded to Files with the SAML metadata usage.")}
+                            ></ak-file-search-input>
+                            <ak-form-element-horizontal
+                                label=${msg("Trust anchor certificate")}
+                                name="signingCertificate"
+                            >
+                                ${AKCertificateSearch({ name: "signingCertificate", noKey: true, allowedKeyTypes: XMLSigningKeyTypes })}
+                                <p class="pf-c-form__helper-text">
+                                    ${msg("Optional. When set, the aggregate must be signed by this certificate.")}
+                                </p>
+                            </ak-form-element-horizontal>
+                            <ak-switch-input
+                                name="createMissingRings"
+                                label=${msg("Create missing key rings")}
+                                ?checked=${true}
+                                help=${msg(
+                                    "Create a key ring for each service provider that publishes more than one certificate.",
+                                )}
+                            ></ak-switch-input>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </ak-form-group>`;
 }
 
 function renderKeyRingFixed(
@@ -241,17 +350,29 @@ export function renderForm({
 }: SAMLProviderFormProps) {
     provider ||= {};
     errors ||= {};
-    const isMetadata = configurationMode === "metadata";
-    const isFile = configurationMode === "file";
+    const mode: ProviderConfigurationMode = configurationMode ?? "manual";
+    const isMetadata = mode === "metadata";
+    const isFile = mode === "file";
+    // A federation has no ACS URL, audience or SLS URL of its own: each service provider
+    // brings them. Only the settings that act as defaults for the service providers stay.
+    const isFederation = mode === "federation";
     // ACS URL and audience come from the metadata in both metadata modes
     const fromMetadata = isMetadata || isFile;
 
+    if (isFederation && provider.pk === undefined) {
+        return renderFederationCreateForm(provider, errors, allowedModes, setConfigurationMode);
+    }
+
     // Says which settings the chosen block takes, so the block is clear at a glance.
-    const paneHelp = isMetadata
-        ? msg("The settings are read from the metadata URL and updated periodically.")
-        : isFile
-          ? msg("The settings are read from the selected metadata file once, when you save.")
-          : msg("The settings below are entered by hand.");
+    const paneHelp = isFederation
+        ? msg(
+              "This provider is a federation. Its service providers are managed on the Federated SPs tab, and the settings below are their defaults.",
+          )
+        : isMetadata
+          ? msg("The settings are read from the metadata URL and updated periodically.")
+          : isFile
+            ? msg("The settings are read from the selected metadata file once, when you save.")
+            : msg("The settings below are entered by hand.");
 
     // Get available hash algorithms for the selected key type
     const keyType = signingKeyType ?? KeyTypeEnum.Rsa;
@@ -272,14 +393,7 @@ export function renderForm({
             <div class="pf-c-form">
                 <div class="pf-c-card pf-m-selectable pf-m-selected">
                     <div class="pf-c-card__body">
-                        <ak-toggle-group
-                            value=${configurationMode ?? "manual"}
-                            @ak-toggle=${setConfigurationMode}
-                        >
-                            ${allowedModes.includes("manual") ? html`<option value="manual">${msg("Manual configuration")}</option>` : nothing}
-                            ${allowedModes.includes("metadata") ? html`<option value="metadata">${msg("Metadata URL")}</option>` : nothing}
-                            ${allowedModes.includes("file") ? html`<option value="file">${msg("Metadata file")}</option>` : nothing}
-                        </ak-toggle-group>
+                        ${renderModeToggle(provider, mode, allowedModes, setConfigurationMode)}
                     </div>
                     <div class="pf-c-card__footer">
                         <div class="pf-c-form">
@@ -367,52 +481,65 @@ export function renderForm({
                     </div>
                 </div>
 
-                <ak-text-input
-                    name="acsUrl"
-                    label=${msg("ACS URL")}
-                    placeholder=${msg("https://...")}
-                    input-hint="code"
-                    inputmode="url"
-                    value="${ifDefined(provider.acsUrl)}"
-                    required
-                    ?readonly=${fromMetadata}
-                    .errorMessages=${errors.acsUrl}
-                    help=${fromMetadata ? msg("Filled in from the metadata.") : ""}
-                ></ak-text-input>
-                <ak-text-input
-                    name="audience"
-                    label=${msg("Audience")}
-                    placeholder="https://..."
-                    input-hint="code"
-                    inputmode="url"
-                    value="${ifDefined(provider.audience)}"
-                    ?readonly=${fromMetadata}
-                    .errorMessages=${errors.audience}
-                    help=${fromMetadata ? msg("Filled in from the metadata.") : ""}
-                ></ak-text-input>
-                <ak-text-input
-                    name="slsUrl"
-                    label=${msg("SLS URL")}
-                    placeholder=${msg("https://...")}
-                    input-hint="code"
-                    inputmode="url"
-                    value="${ifDefined(provider.slsUrl)}"
-                    .errorMessages=${errors.slsUrl}
-                    help=${msg(
-                        "Optional Single Logout Service URL to send logout responses to. If not set, no logout response will be sent.",
-                    )}
-                    @input=${setHasSlsUrl}
-                ></ak-text-input>
                 ${
-                    hasSlsUrl
-                        ? renderHasSlsUrl(
-                              provider,
-                              hasPostBinding,
-                              setSlsBinding,
-                              logoutMethod,
-                              setLogoutMethod,
-                          )
-                        : nothing
+                    isFederation
+                        ? html`<ak-radio-input
+                              label=${msg("Logout Method")}
+                              name="logoutMethod"
+                              .options=${logoutMethodOptions(true)}
+                              .value=${logoutMethod}
+                              help=${msg(
+                                  "Method to use for logout with service providers that have an SLS URL.",
+                              )}
+                              @change=${setLogoutMethod}
+                          ></ak-radio-input>`
+                        : html`<ak-text-input
+                                  name="acsUrl"
+                                  label=${msg("ACS URL")}
+                                  placeholder=${msg("https://...")}
+                                  input-hint="code"
+                                  inputmode="url"
+                                  value="${ifDefined(provider.acsUrl)}"
+                                  required
+                                  ?readonly=${fromMetadata}
+                                  .errorMessages=${errors.acsUrl}
+                                  help=${fromMetadata ? msg("Filled in from the metadata.") : ""}
+                              ></ak-text-input>
+                              <ak-text-input
+                                  name="audience"
+                                  label=${msg("Audience")}
+                                  placeholder="https://..."
+                                  input-hint="code"
+                                  inputmode="url"
+                                  value="${ifDefined(provider.audience)}"
+                                  ?readonly=${fromMetadata}
+                                  .errorMessages=${errors.audience}
+                                  help=${fromMetadata ? msg("Filled in from the metadata.") : ""}
+                              ></ak-text-input>
+                              <ak-text-input
+                                  name="slsUrl"
+                                  label=${msg("SLS URL")}
+                                  placeholder=${msg("https://...")}
+                                  input-hint="code"
+                                  inputmode="url"
+                                  value="${ifDefined(provider.slsUrl)}"
+                                  .errorMessages=${errors.slsUrl}
+                                  help=${msg(
+                                      "Optional Single Logout Service URL to send logout responses to. If not set, no logout response will be sent.",
+                                  )}
+                                  @input=${setHasSlsUrl}
+                              ></ak-text-input>
+                              ${
+                                  hasSlsUrl
+                                      ? renderHasSlsUrl(
+                                            provider,
+                                            hasPostBinding,
+                                            setSlsBinding,
+                                            logoutMethod,
+                                            setLogoutMethod,
+                                        )
+                                      : nothing
+                              }`
                 }
             </div>
         </ak-form-group>
@@ -624,15 +751,19 @@ export function renderForm({
                         "Sets a custom EntityID/Issuer to override the authentik generated default.",
                     )}
                 ></ak-text-input>
-                <ak-radio-input
-                    label=${msg("Service Provider Binding")}
-                    name="spBinding"
-                    .options=${serviceProviderBindingOptions}
-                    .value=${provider.spBinding ?? SAMLBindingsEnum.Post}
-                    help=${msg(
-                        "Determines how authentik sends the response back to the Service Provider.",
-                    )}
-                ></ak-radio-input>
+                ${
+                    isFederation
+                        ? nothing
+                        : html`<ak-radio-input
+                              label=${msg("Service Provider Binding")}
+                              name="spBinding"
+                              .options=${serviceProviderBindingOptions}
+                              .value=${provider.spBinding ?? SAMLBindingsEnum.Post}
+                              help=${msg(
+                                  "Determines how authentik sends the response back to the Service Provider.",
+                              )}
+                          ></ak-radio-input>`
+                }
                 <ak-switch-input
                     name="ignoreForceAuthn"
                     label=${msg("Ignore ForceAuthn")}

@@ -36,6 +36,7 @@ from authentik.providers.saml.models import (
 )
 from authentik.providers.saml.native_logout import NativeLogoutStageView
 from authentik.providers.saml.processors.logout_response_processor import LogoutResponseProcessor
+from authentik.providers.saml.resolve import SessionLogoutTarget, session_logout_target
 from authentik.providers.saml.tasks import send_saml_logout_response
 from authentik.providers.saml.utils.encoding import nice64
 from authentik.providers.saml.views.flows import (
@@ -115,6 +116,29 @@ class SPInitiatedSLOView(PolicyAccessView):
         )
         return bad_request_message(self.request, message)
 
+    def _logout_target(self, request: HttpRequest) -> tuple[str | None, SessionLogoutTarget | None]:
+        """Look up the SAML session: its issuer goes into the logout response, and a session
+        issued to a nested SP of a federation provider is answered at that SP's SLS."""
+        auth_session = AuthenticatedSession.from_request(request, request.user)
+        saml_session = None
+        if auth_session:
+            saml_session = (
+                SAMLSession.objects.filter(
+                    session=auth_session,
+                    user=request.user,
+                    provider=self.provider,
+                )
+                .select_related("federated_sp__sp")
+                .first()
+            )
+        if saml_session is not None:
+            return saml_session.issuer, session_logout_target(saml_session)
+        if self.provider.sls_url:
+            return None, SessionLogoutTarget(
+                sls_url=self.provider.sls_url, sls_binding=self.provider.sls_binding
+            )
+        return None, None
+
     def get(self, request: HttpRequest, application_slug: str) -> HttpResponse:
         """Verify the SAML Request, and if valid initiate the FlowPlanner for the application"""
 
@@ -133,7 +157,9 @@ class SPInitiatedSLOView(PolicyAccessView):
             },
         )
 
-        if self.provider.sls_url:
+        session_issuer, target = self._logout_target(request)
+
+        if target is not None:
             # Get logout request and extract relay state
             logout_request = self.plan_context.get(PLAN_CONTEXT_SAML_LOGOUT_REQUEST)
             relay_state = logout_request.relay_state if logout_request else None
@@ -141,31 +167,19 @@ class SPInitiatedSLOView(PolicyAccessView):
             # Store relay state for the logout response
             plan.context[PLAN_CONTEXT_SAML_RELAY_STATE] = relay_state
 
-            # Look up the session issuer to use in the logout response
-            auth_session = AuthenticatedSession.from_request(request, request.user)
-            session_issuer = None
-            if auth_session:
-                saml_session = SAMLSession.objects.filter(
-                    session=auth_session,
-                    user=request.user,
-                    provider=self.provider,
-                ).first()
-                if saml_session:
-                    session_issuer = saml_session.issuer
-
             if self.provider.logout_method == SAMLLogoutMethods.FRONTCHANNEL_NATIVE:
                 # Native mode - user will be redirected/posted away from authentik
                 processor = LogoutResponseProcessor(
                     self.provider,
                     logout_request,
-                    destination=self.provider.sls_url,
+                    destination=target.sls_url,
                     issuer=session_issuer,
                 )
 
-                if self.provider.sls_binding == SAMLBindings.POST:
+                if target.sls_binding == SAMLBindings.POST:
                     logout_response = processor.encode_post()
                     logout_data = {
-                        "post_url": self.provider.sls_url,
+                        "post_url": target.sls_url,
                         "saml_response": logout_response,
                         "saml_relay_state": relay_state,
                         "provider_name": self.provider.name,
@@ -184,11 +198,11 @@ class SPInitiatedSLOView(PolicyAccessView):
             elif self.provider.logout_method == SAMLLogoutMethods.BACKCHANNEL:
                 # Backchannel mode - server sends logout response directly to SP in background
                 # No user interaction needed
-                if self.provider.sls_binding != SAMLBindings.POST:
+                if target.sls_binding != SAMLBindings.POST:
                     LOGGER.warning(
                         "Backchannel logout requires POST binding, but provider is configured "
                         "with %s binding",
-                        self.provider.sls_binding,
+                        target.sls_binding,
                         provider=self.provider,
                     )
 
@@ -196,7 +210,7 @@ class SPInitiatedSLOView(PolicyAccessView):
                 # This doesn't block the user's logout from completing
                 send_saml_logout_response.send(
                     provider_pk=self.provider.pk,
-                    sls_url=self.provider.sls_url,
+                    sls_url=target.sls_url,
                     logout_request_id=logout_request.id if logout_request else None,
                     relay_state=relay_state,
                     issuer=session_issuer,
@@ -205,7 +219,7 @@ class SPInitiatedSLOView(PolicyAccessView):
                 LOGGER.debug(
                     "Queued backchannel logout response",
                     provider=self.provider,
-                    sls_url=self.provider.sls_url,
+                    sls_url=target.sls_url,
                 )
 
                 # Just end the session - no user interaction needed
@@ -215,15 +229,15 @@ class SPInitiatedSLOView(PolicyAccessView):
                 processor = LogoutResponseProcessor(
                     self.provider,
                     logout_request,
-                    destination=self.provider.sls_url,
+                    destination=target.sls_url,
                     issuer=session_issuer,
                 )
 
                 logout_response = processor.build_response()
 
-                if self.provider.sls_binding == SAMLBindings.POST:
+                if target.sls_binding == SAMLBindings.POST:
                     logout_data = {
-                        "url": self.provider.sls_url,
+                        "url": target.sls_url,
                         "saml_response": nice64(logout_response),
                         "saml_relay_state": relay_state,
                         "provider_name": self.provider.name,

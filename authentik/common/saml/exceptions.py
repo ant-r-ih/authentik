@@ -13,6 +13,7 @@ ERROR_FAILED_TO_VERIFY = _("Failed to verify signature")
 ERROR_ACS_URL_MISMATCH = _(
     "The ACS URL in the request does not match the ACS URL configured on the provider."
 )
+ERROR_UNKNOWN_SERVICE_PROVIDER = _("The service provider is not registered with this provider.")
 
 
 class CannotHandleAssertion(TracingIgnoredException):

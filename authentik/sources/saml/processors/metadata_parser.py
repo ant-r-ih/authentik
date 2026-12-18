@@ -1,5 +1,6 @@
 """SAML IdentityProvider Metadata Parser and dataclass"""
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import xmlsec
@@ -17,6 +18,15 @@ from authentik.common.saml.constants import (
 from authentik.crypto.models import CertificateKeyPair, CertificateKeyPairRing, format_cert
 from authentik.flows.models import Flow
 from authentik.lib.xml import lxml_from_string
+from authentik.providers.saml.models import SAMLIDP
+from authentik.providers.saml.processors.entities import (
+    APPLY_POLICY_FORCE,
+    APPLY_POLICY_IF_NOT_DEVIATED,
+    MetadataApplyResult,
+    MetadataCompareResult,
+    SAMLIDPEntityApplier,
+    compare_idp,
+)
 from authentik.sources.saml.models import SAMLBindingTypes, SAMLNameIDPolicy, SAMLSource
 
 LOGGER = get_logger()
@@ -24,6 +34,14 @@ LOGGER = get_logger()
 # Which binding to pick when metadata advertises an endpoint for more than one of them.
 # Redirect is the source's default.
 BINDING_PREFERENCE = (SAML_BINDING_REDIRECT, SAML_BINDING_POST)
+__all__ = [
+    "APPLY_POLICY_FORCE",
+    "APPLY_POLICY_IF_NOT_DEVIATED",
+    "IdentityProviderMetadata",
+    "IdentityProviderMetadataParser",
+    "MetadataApplyResult",
+    "MetadataCompareResult",
+]
 BINDING_TYPES = {
     SAML_BINDING_REDIRECT: SAMLBindingTypes.REDIRECT,
     SAML_BINDING_POST: SAMLBindingTypes.POST,
@@ -140,6 +158,29 @@ class IdentityProviderMetadata:
         source.save()
         return source
 
+    def compare_idp(
+        self, parent: SAMLSource, *, target: SAMLIDP | None = None
+    ) -> MetadataCompareResult:
+        """Compare the metadata with the IdP entity under `parent` (federation)."""
+        return compare_idp(self, parent=parent, target=target)
+
+    def to_idp(
+        self,
+        parent: SAMLSource,
+        *,
+        policy: str = APPLY_POLICY_IF_NOT_DEVIATED,
+        target: SAMLIDP | None = None,
+        create_missing_rings: bool = True,
+    ) -> MetadataApplyResult:
+        """Create or update the IdP entity under `parent` (federation), using `policy`."""
+        return SAMLIDPEntityApplier.apply(
+            self,
+            parent=parent,
+            policy=policy,
+            target=target,
+            create_missing_rings=create_missing_rings,
+        )
+
 
 class IdentityProviderMetadataParser:
     """Identity-Provider Metadata Parser"""
@@ -177,16 +218,15 @@ class IdentityProviderMetadataParser:
         return pems
 
     def get_keydescriptor_cert_pems(self, root: etree.Element, *, use: str | None) -> list[str]:
-        """The X509Certificates of the IDPSSODescriptor's KeyDescriptors for `use`, as PEM."""
+        """The X509Certificates of the IDPSSODescriptor's KeyDescriptors for `use`, as PEM.
+        `root` is the IDPSSODescriptor or its EntityDescriptor, so only that entity counts."""
+        descriptor = "(self::md:IDPSSODescriptor | ./md:IDPSSODescriptor)/md:KeyDescriptor"
         if use == "signing":
-            xp = "//md:IDPSSODescriptor/md:KeyDescriptor[@use='signing']//ds:X509Certificate/text()"
+            xp = f"{descriptor}[@use='signing']//ds:X509Certificate/text()"
         elif use == "encryption":
-            xp = (
-                "//md:IDPSSODescriptor/md:KeyDescriptor[@use='encryption']"
-                "//ds:X509Certificate/text()"
-            )
+            xp = f"{descriptor}[@use='encryption']//ds:X509Certificate/text()"
         elif use is None:
-            xp = "//md:IDPSSODescriptor/md:KeyDescriptor[not(@use)]//ds:X509Certificate/text()"
+            xp = f"{descriptor}[not(@use)]//ds:X509Certificate/text()"
         else:
             raise ValueError("Invalid use")
         out: list[str] = []
@@ -200,7 +240,7 @@ class IdentityProviderMetadataParser:
         """If the metadata is signed, verify the signature with `keypair`. Unsigned metadata
         passes, as there is nothing to verify."""
         if not root.xpath(
-            "/md:EntityDescriptor/ds:Signature | /md:EntitiesDescriptor/ds:Signature",
+            "./ds:Signature",
             namespaces=NS_MAP,
         ):
             return
@@ -215,7 +255,7 @@ class IdentityProviderMetadataParser:
         """Verify the metadata's own signature (on the EntityDescriptor or the EntitiesDescriptor)
         against any of `pems`. Raises ValueError when it doesn't verify."""
         signature_nodes = root.xpath(
-            "/md:EntityDescriptor/ds:Signature | /md:EntitiesDescriptor/ds:Signature",
+            "./ds:Signature",
             namespaces=NS_MAP,
         )
         if len(signature_nodes) != 1:
@@ -237,7 +277,7 @@ class IdentityProviderMetadataParser:
         is present must verify against the certificates the metadata publishes."""
         has_signature = bool(
             root.xpath(
-                "/md:EntityDescriptor/ds:Signature | /md:EntitiesDescriptor/ds:Signature",
+                "./ds:Signature",
                 namespaces=NS_MAP,
             )
         )
@@ -253,7 +293,7 @@ class IdentityProviderMetadataParser:
             self.verify_signature(root, pems)
 
     def select_endpoint(
-        self, endpoints: list[etree.Element]
+        self, endpoints: list[etree.Element], *, prefer_default: bool = False
     ) -> tuple[str, str] | tuple[None, None]:
         """Select the endpoint authentik should use out of `endpoints`, ignoring any endpoint
         with a binding we don't support. Endpoints are picked by `BINDING_PREFERENCE` first,
@@ -267,20 +307,90 @@ class IdentityProviderMetadataParser:
                     "Skipping endpoint with unsupported binding", binding=binding, location=location
                 )
                 continue
-            supported.append((binding, location))
+            default = endpoint.attrib.get("isDefault", "").lower() == "true"
+            supported.append((binding, location, default))
         if not supported:
             return None, None
-        return sorted(supported, key=lambda endpoint: BINDING_PREFERENCE.index(endpoint[0]))[0]
+        binding, location, _ = sorted(
+            supported,
+            key=lambda endpoint: (
+                # Federation metadata marks the endpoint to use with isDefault
+                (not endpoint[2]) if prefer_default else 0,
+                BINDING_PREFERENCE.index(endpoint[0]),
+            ),
+        )[0]
+        return binding, location
 
-    def parse(self, raw_xml: str) -> IdentityProviderMetadata:
-        """Parse raw XML to IdentityProviderMetadata"""
+    def _require_trust(self) -> None:
         if self.signing_certificate is None and not self.accept_published_certs:
             raise ValueError(
                 "Metadata needs a trust certificate, the certificates in the metadata are not "
                 "accepted"
             )
-        root = lxml_from_string(raw_xml.encode())
 
+    def parse(self, raw_xml: str) -> IdentityProviderMetadata:
+        """Parse raw XML of one IdP EntityDescriptor to IdentityProviderMetadata"""
+        self._require_trust()
+        root = lxml_from_string(raw_xml.encode())
+        if root.tag == f"{{{NS_SAML_METADATA}}}EntitiesDescriptor":
+            # An aggregate with exactly one IdP entity is parsed like a single document
+            if self.signing_certificate is not None:
+                if not root.xpath("./ds:Signature", namespaces=NS_MAP):
+                    raise ValueError("Metadata is not signed, but a trust certificate is required")
+                self.verify_signature(root, [self.signing_certificate.certificate_data])
+            entities = [
+                entity
+                for entity in root.iter(f"{{{NS_SAML_METADATA}}}EntityDescriptor")
+                if entity.find(f"{{{NS_SAML_METADATA}}}IDPSSODescriptor") is not None
+            ]
+            if not entities:
+                raise ValueError("Metadata has no IdP EntityDescriptor")
+            if len(entities) > 1:
+                raise ValueError("Metadata has multiple IdP entities")
+            return self._parse_entity(entities[0], check_signature=self.signing_certificate is None)
+        return self._parse_entity(root)
+
+    def iter_entities(self, raw_xml: str) -> Iterator[IdentityProviderMetadata]:
+        """Yield every IdP entity of a metadata document, also of an aggregate (federation)
+        EntitiesDescriptor. With a trust certificate the document must be signed by it.
+
+        Entities that cannot be parsed (e.g. an invalid certificate or signature) are
+        skipped instead of aborting the whole document."""
+        self._require_trust()
+        root = lxml_from_string(raw_xml.encode())
+        if root.tag != f"{{{NS_SAML_METADATA}}}EntitiesDescriptor":
+            yield self._parse_entity(root, prefer_default=True)
+            return
+        if self.signing_certificate is not None:
+            if not root.xpath("./ds:Signature", namespaces=NS_MAP):
+                raise ValueError("Metadata is not signed, but a trust certificate is required")
+            self.verify_signature(root, [self.signing_certificate.certificate_data])
+        for entity in root.iter(f"{{{NS_SAML_METADATA}}}EntityDescriptor"):
+            if entity.find(f"{{{NS_SAML_METADATA}}}IDPSSODescriptor") is None:
+                continue
+            try:
+                # The aggregate's signature covers the entities; without a trust certificate,
+                # an entity's own signature is checked against its advertised certificates.
+                yield self._parse_entity(
+                    entity,
+                    check_signature=self.signing_certificate is None,
+                    prefer_default=True,
+                )
+            except (ValueError, KeyError) as exc:
+                LOGGER.warning(
+                    "Skipping IdP entity that cannot be parsed",
+                    entity_id=entity.attrib.get("entityID"),
+                    error=str(exc),
+                )
+
+    def _parse_entity(
+        self,
+        root: etree.Element,
+        *,
+        check_signature: bool = True,
+        prefer_default: bool = False,
+    ) -> IdentityProviderMetadata:
+        """Parse one IdP EntityDescriptor."""
         entity_id = root.attrib["entityID"]
         descriptors = root.findall(f"{{{NS_SAML_METADATA}}}IDPSSODescriptor")
         if len(descriptors) < 1:
@@ -291,7 +401,9 @@ class IdentityProviderMetadataParser:
         sso_services = descriptor.findall(f"{{{NS_SAML_METADATA}}}SingleSignOnService")
         if len(sso_services) < 1:
             raise ValueError("No SingleSignOnService found.")
-        sso_binding, sso_location = self.select_endpoint(sso_services)
+        sso_binding, sso_location = self.select_endpoint(
+            sso_services, prefer_default=prefer_default
+        )
         if not sso_binding:
             raise ValueError(
                 "No SingleSignOnService with a supported binding found. "
@@ -302,7 +414,8 @@ class IdentityProviderMetadataParser:
         signing_keypair = (
             CertificateKeyPair(certificate_data=signing_pems[0]) if signing_pems else None
         )
-        self.check_metadata_signature(root, descriptor)
+        if check_signature:
+            self.check_metadata_signature(root, descriptor)
 
         # Collect the NameIDFormats we support, formats we don't know are skipped
         name_id_formats = []
@@ -314,7 +427,9 @@ class IdentityProviderMetadataParser:
                 LOGGER.debug("Skipping unsupported NameIDFormat", name_id_format=value)
 
         slo_services = descriptor.findall(f"{{{NS_SAML_METADATA}}}SingleLogoutService")
-        slo_binding, slo_location = self.select_endpoint(slo_services)
+        slo_binding, slo_location = self.select_endpoint(
+            slo_services, prefer_default=prefer_default
+        )
 
         display_names = root.xpath(
             "./md:Extensions/mdui:UIInfo/mdui:DisplayName | "

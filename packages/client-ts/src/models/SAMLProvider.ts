@@ -87,6 +87,7 @@ export interface SAMLProvider {
      * Return internal model name
      */
     readonly metaModelName: string;
+    readonly isFederation: boolean;
     acsUrl?: string;
     /**
      * Single Logout Service URL where the logout response should be sent.
@@ -315,6 +316,13 @@ export function instanceOfSAMLProvider(value: object): value is SAMLProvider {
     )
         return false;
     if (
+        (!("isFederation" in (value as Record<string, any>)) &&
+            !("is_federation" in (value as Record<string, any>))) ||
+        ((value as Record<string, any>)["isFederation"] === undefined &&
+            (value as Record<string, any>)["is_federation"] === undefined)
+    )
+        return false;
+    if (
         (!("urlDownloadMetadata" in (value as Record<string, any>)) &&
             !("url_download_metadata" in (value as Record<string, any>))) ||
         ((value as Record<string, any>)["urlDownloadMetadata"] === undefined &&
@@ -408,6 +416,7 @@ export function SAMLProviderFromJSONTyped(json: any, ignoreDiscriminator: boolea
         verboseName: json["verbose_name"],
         verboseNamePlural: json["verbose_name_plural"],
         metaModelName: json["meta_model_name"],
+        isFederation: json["is_federation"],
         acsUrl: json["acs_url"] == null ? undefined : json["acs_url"],
         slsUrl: json["sls_url"] == null ? undefined : json["sls_url"],
         metadataUrl: json["metadata_url"] == null ? undefined : json["metadata_url"],
@@ -549,6 +558,7 @@ export function SAMLProviderToJSONTyped(
         | "verboseName"
         | "verboseNamePlural"
         | "metaModelName"
+        | "isFederation"
         | "urlDownloadMetadata"
         | "urlIssuer"
         | "urlUnified"

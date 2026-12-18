@@ -72,3 +72,9 @@ class UnsupportedNameIDFormat(SAMLException):
     """Exception raised when SAML Response contains NameID Format not supported."""
 
     default_message = "The NameID Format in the SAML Response is not supported."
+
+
+class UnknownIdentityProvider(SAMLException):
+    """The issuer is not an enabled identity provider of a federation source."""
+
+    default_message = "The identity provider is not registered with this source."

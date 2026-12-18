@@ -376,6 +376,17 @@ class SAMLProvider(Provider):
     def component(self) -> str:
         return "ak-provider-saml-form"
 
+    def get_sp(self, entity_id: str | None):
+        """Return enabled SAMLSP for the given entity_id."""
+        if not entity_id or not self._is_pk_set():
+            return None
+        return self.service_providers.filter(enabled=True, entity_id=entity_id).first()
+
+    @property
+    def is_federation(self) -> bool:
+        """A federation provider has no ACS URL of its own and only serves its nested SPs."""
+        return not self.acs_url and self._is_pk_set() and self.service_providers.exists()
+
     def __str__(self):
         return f"SAML Provider {self.name}"
 
@@ -477,3 +488,10 @@ class SAMLSession(InternallyManagedMixin, SerializerModel, ExpiringModel):
             models.Index(fields=["provider", "user"]),
             models.Index(fields=["session"]),
         ]
+
+
+from authentik.providers.saml import models_federation as federation_models  # noqa: E402
+
+SAMLSP = federation_models.SAMLSP
+SAMLIDP = federation_models.SAMLIDP
+SAMLSessionServiceProvider = federation_models.SAMLSessionServiceProvider

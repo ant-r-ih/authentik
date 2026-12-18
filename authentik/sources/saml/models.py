@@ -364,6 +364,17 @@ class SAMLSource(Source):
             return static("authentik/sources/saml/light.png")
         return icon
 
+    def get_idp(self, entity_id: str | None):
+        """Return enabled SAMLIDP for the given entity_id."""
+        if not entity_id or not self._is_pk_set():
+            return None
+        return self.identity_providers.filter(enabled=True, entity_id=entity_id).first()
+
+    @property
+    def is_federation(self) -> bool:
+        """A federation source has no SSO URL of its own and only uses its nested IdPs."""
+        return not self.sso_url and self._is_pk_set() and self.identity_providers.exists()
+
     def ui_login_button(self, request: HttpRequest) -> UILoginButton:
         return UILoginButton(
             challenge=RedirectChallenge(

@@ -102,6 +102,7 @@ export interface SAMLSource {
     icon?: string;
     readonly iconUrl: string;
     readonly iconThemedUrls: ThemedUrls | null;
+    readonly isFederation: boolean;
     /**
      * How the source determines if an existing group should be used or a new group created.
      */
@@ -235,6 +236,13 @@ export function instanceOfSAMLSource(value: object): value is SAMLSource {
     )
         return false;
     if (
+        (!("isFederation" in (value as Record<string, any>)) &&
+            !("is_federation" in (value as Record<string, any>))) ||
+        ((value as Record<string, any>)["isFederation"] === undefined &&
+            (value as Record<string, any>)["is_federation"] === undefined)
+    )
+        return false;
+    if (
         (!("preAuthenticationFlow" in (value as Record<string, any>)) &&
             !("pre_authentication_flow" in (value as Record<string, any>))) ||
         ((value as Record<string, any>)["preAuthenticationFlow"] === undefined &&
@@ -299,6 +307,7 @@ export function SAMLSourceFromJSONTyped(json: any, ignoreDiscriminator: boolean)
         icon: json["icon"] == null ? undefined : json["icon"],
         iconUrl: json["icon_url"],
         iconThemedUrls: ThemedUrlsFromJSON(json["icon_themed_urls"]),
+        isFederation: json["is_federation"],
         groupMatchingMode:
             json["group_matching_mode"] == null
                 ? undefined
@@ -405,6 +414,7 @@ export function SAMLSourceToJSONTyped(
         | "managed"
         | "iconUrl"
         | "iconThemedUrls"
+        | "isFederation"
         | "urlIssuer"
     > | null,
     ignoreDiscriminator: boolean = false,

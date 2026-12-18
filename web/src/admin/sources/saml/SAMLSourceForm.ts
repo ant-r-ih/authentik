@@ -38,6 +38,7 @@ import {
     GroupMatchingModeEnum,
     SAMLNameIDPolicyEnum,
     SAMLSource,
+    SAMLSourceFederationRequest,
     SignatureAlgorithmEnum,
     SourcesApi,
     UsageEnum,
@@ -55,6 +56,11 @@ enum ConfigurationMode {
     Manual = "manual",
     Metadata = "metadata",
     File = "file",
+    /**
+     * A source without an SSO URL of its own, whose identity providers come from a
+     * metadata aggregate.
+     */
+    Federation = "federation",
 }
 
 type KeyMode = "kp" | "ring";
@@ -163,9 +169,11 @@ export class SAMLSourceForm extends BaseSourceForm<SAMLSource> {
     protected override assignInstance(instance: SAMLSource | null): void {
         super.assignInstance(instance);
 
-        this.configurationMode = instance?.metadataUrl
-            ? ConfigurationMode.Metadata
-            : ConfigurationMode.Manual;
+        this.configurationMode = instance?.isFederation
+            ? ConfigurationMode.Federation
+            : instance?.metadataUrl
+              ? ConfigurationMode.Metadata
+              : ConfigurationMode.Manual;
 
         // A source uses either a single keypair or a ring per usage; start from whatever is bound.
         this.signingKeyMode = instance?.signingKpRing ? "ring" : "kp";
@@ -237,8 +245,16 @@ export class SAMLSourceForm extends BaseSourceForm<SAMLSource> {
         }
     }
 
+    /** Whether the verification certificate is entered by hand, not taken from metadata. */
+    protected get verificationByHand(): boolean {
+        return (
+            this.configurationMode === ConfigurationMode.Manual ||
+            this.configurationMode === ConfigurationMode.Federation
+        );
+    }
+
     protected hasVerificationSource(): boolean {
-        if (this.configurationMode !== ConfigurationMode.Manual) {
+        if (!this.verificationByHand) {
             return true;
         }
 
@@ -249,7 +265,37 @@ export class SAMLSourceForm extends BaseSourceForm<SAMLSource> {
         return !!this.instance?.verificationKpRing;
     }
 
+    /**
+     * Creates the source and imports the selected aggregate in one step. Only the fields
+     * of the federation create form are rendered, so the serialized form holds just those.
+     */
+    protected sendFederationCreate(data: SAMLSource): Promise<SAMLSource> {
+        const fields = data as unknown as Partial<SAMLSourceFederationRequest>;
+
+        return aki(SourcesApi).sourcesSamlFederationCreate({
+            sAMLSourceFederationRequest: {
+                name: data.name,
+                slug: data.slug,
+                preAuthenticationFlow: data.preAuthenticationFlow,
+                authenticationFlow: data.authenticationFlow || undefined,
+                enrollmentFlow: data.enrollmentFlow || undefined,
+                fileRef: fields.fileRef ?? "",
+                signingCertificate: fields.signingCertificate || undefined,
+                createMissingRings: fields.createMissingRings ?? true,
+            },
+        });
+    }
+
     protected override async send(data: SAMLSource): Promise<SAMLSource> {
+        if (this.configurationMode === ConfigurationMode.Federation && !this.instance) {
+            return this.sendFederationCreate(data);
+        }
+
+        // A federation has no SSO URL of its own; its identity providers bring theirs.
+        if (this.configurationMode === ConfigurationMode.Federation) {
+            data.ssoUrl = "";
+        }
+
         // Only the fields of the active mode are rendered, so the metadata URL has to be
         // cleared explicitly, otherwise the manual settings would keep being overwritten.
         if (this.configurationMode !== ConfigurationMode.Metadata) {
@@ -272,7 +318,7 @@ export class SAMLSourceForm extends BaseSourceForm<SAMLSource> {
 
         // The verification rings are managed by the metadata sync in metadata mode, so only
         // touch them when the verification certificate is entered by hand.
-        if (this.configurationMode === ConfigurationMode.Manual) {
+        if (this.verificationByHand) {
             if (this.verificationKeyMode === "kp") {
                 data.verificationKpRing = null;
             } else {
@@ -369,38 +415,46 @@ export class SAMLSourceForm extends BaseSourceForm<SAMLSource> {
                 >
                 </ak-radio>
             </ak-form-element-horizontal>
-            ${keyed(
-                this.keyModeRevision,
-                html`<ak-radio-input
-                    label=${msg("Verification key source")}
-                    .options=${keyModeOptions}
-                    .value=${this.verificationKeyMode}
-                    help=${msg("Use a single certificate or a key ring to validate incoming signatures.")}
-                    @change=${(ev: CustomEvent<RadioChangeEventDetail<KeyMode>>) => {
-                        this.keyModeChanged("verification", ev.detail.value);
-                    }}
-                ></ak-radio-input>`,
-            )}
-            ${
-                this.verificationKeyMode === "kp"
-                    ? html`<ak-form-element-horizontal
-                          label=${msg("Verification Certificate")}
-                          name="verificationKp"
-                      >
-                          ${AKCertificateSearch({ name: "verificationKp", value: this.instance?.verificationKp, noKey: true, allowedKeyTypes: XMLSigningKeyTypes, onChange: this.setHasSigningCert })}
-                          <p class="pf-c-form__helper-text">
-                              ${msg(
-                                  "When selected, incoming assertion's Signatures will be validated against this certificate. To allow unsigned Requests, leave on default.",
-                              )}
-                          </p>
-                      </ak-form-element-horizontal>`
-                    : renderKeyRingFixed(
-                          "verificationKpRing",
-                          this.instance?.verificationKpRing,
-                          msg("Verification Key ring"),
-                      )
-            }
-            ${this.hasVerificationSource() ? this.renderHasSigningCert() : nothing}`;
+            ${this.renderVerificationSettings()}`;
+    }
+
+    /**
+     * The verification certificate entered by hand. A federation keeps it as the default for
+     * its identity providers.
+     */
+    protected renderVerificationSettings(): TemplateResult {
+        return html`${keyed(
+            this.keyModeRevision,
+            html`<ak-radio-input
+                label=${msg("Verification key source")}
+                .options=${keyModeOptions}
+                .value=${this.verificationKeyMode}
+                help=${msg("Use a single certificate or a key ring to validate incoming signatures.")}
+                @change=${(ev: CustomEvent<RadioChangeEventDetail<KeyMode>>) => {
+                    this.keyModeChanged("verification", ev.detail.value);
+                }}
+            ></ak-radio-input>`,
+        )}
+        ${
+            this.verificationKeyMode === "kp"
+                ? html`<ak-form-element-horizontal
+                      label=${msg("Verification Certificate")}
+                      name="verificationKp"
+                  >
+                      ${AKCertificateSearch({ name: "verificationKp", value: this.instance?.verificationKp, noKey: true, allowedKeyTypes: XMLSigningKeyTypes, onChange: this.setHasSigningCert })}
+                      <p class="pf-c-form__helper-text">
+                          ${msg(
+                              "When selected, incoming assertion's Signatures will be validated against this certificate. To allow unsigned Requests, leave on default.",
+                          )}
+                      </p>
+                  </ak-form-element-horizontal>`
+                : renderKeyRingFixed(
+                      "verificationKpRing",
+                      this.instance?.verificationKpRing,
+                      msg("Verification Key ring"),
+                  )
+        }
+        ${this.hasVerificationSource() ? this.renderHasSigningCert() : nothing}`;
     }
 
     protected renderMetadataSettings(): TemplateResult {
@@ -450,6 +504,126 @@ export class SAMLSourceForm extends BaseSourceForm<SAMLSource> {
             ${this.renderHasSigningCert()}`;
     }
 
+    protected renderFederationSettings(): TemplateResult {
+        return html`<p class="pf-c-form__helper-text">
+                ${msg(
+                    "This source is a federation. Its identity providers are managed on the Federated IdPs tab, and the settings below are their defaults.",
+                )}
+            </p>
+            ${this.renderVerificationSettings()}`;
+    }
+
+    protected renderFederationCreateSettings(): TemplateResult {
+        return html`<p class="pf-c-form__helper-text">
+                ${msg(
+                    "The source is created with the identity providers of the selected metadata aggregate. Its other settings can be changed after it is created.",
+                )}
+            </p>
+            <ak-file-search-input
+                name="fileRef"
+                label=${msg("Aggregate metadata file")}
+                .usage=${UsageEnum.SamlMetadata}
+                required
+                help=${msg("Metadata aggregate uploaded to Files with the SAML metadata usage.")}
+            ></ak-file-search-input>
+            <ak-form-element-horizontal
+                label=${msg("Trust anchor certificate")}
+                name="signingCertificate"
+            >
+                ${AKCertificateSearch({ name: "signingCertificate", noKey: true, allowedKeyTypes: XMLSigningKeyTypes })}
+                <p class="pf-c-form__helper-text">
+                    ${msg("Optional. When set, the aggregate must be signed by this certificate.")}
+                </p>
+            </ak-form-element-horizontal>
+            <ak-switch-input
+                name="createMissingRings"
+                label=${msg("Create missing key rings")}
+                ?checked=${true}
+                help=${msg(
+                    "Create a key ring for each identity provider that publishes more than one certificate.",
+                )}
+            ></ak-switch-input>`;
+    }
+
+    /**
+     * The configuration mode toggle. A federation stays a federation, and an existing single
+     * source cannot become one, so the modes that do not apply are shown disabled.
+     */
+    protected renderModeToggle(): TemplateResult {
+        const isFederation = !!this.instance?.isFederation;
+        const creating = !this.instance;
+
+        const disabled = (mode: ConfigurationMode) =>
+            isFederation
+                ? mode !== ConfigurationMode.Federation
+                : mode === ConfigurationMode.Federation && !creating;
+
+        return html`<ak-toggle-group
+            value=${this.configurationMode}
+            @ak-toggle=${(ev: ToggleGroupEvent<ConfigurationMode>) => {
+                this.configurationMode = ev.value;
+            }}
+        >
+            <option
+                value=${ConfigurationMode.Manual}
+                ?disabled=${disabled(ConfigurationMode.Manual)}
+            >
+                ${msg("Manual configuration")}
+            </option>
+            <option
+                value=${ConfigurationMode.Metadata}
+                ?disabled=${disabled(ConfigurationMode.Metadata)}
+            >
+                ${msg("Metadata URL")}
+            </option>
+            <option value=${ConfigurationMode.File} ?disabled=${disabled(ConfigurationMode.File)}>
+                ${msg("Metadata file")}
+            </option>
+            <option
+                value=${ConfigurationMode.Federation}
+                ?disabled=${disabled(ConfigurationMode.Federation)}
+            >
+                ${msg("Federation metadata")}
+            </option>
+        </ak-toggle-group>`;
+    }
+
+    /**
+     * Creating a federation takes only what the federation endpoint accepts: the source is
+     * created and the aggregate imported in one step.
+     */
+    protected renderFederationCreateForm(): TemplateResult {
+        return html`<ak-text-input
+                label=${msg("Source Name")}
+                placeholder=${msg("Type a name for this source...")}
+                required
+                name="name"
+            ></ak-text-input>
+            <ak-slug-input
+                name="slug"
+                placeholder=${msg("e.g. my-saml-source")}
+                label=${msg("Slug")}
+                required
+                input-hint="code"
+            ></ak-slug-input>
+            <ak-form-group open label="${msg("Protocol settings")}">
+                <div class="pf-c-form">
+                    <div class="pf-c-card pf-m-selectable pf-m-selected">
+                        <div class="pf-c-card__body">${this.renderModeToggle()}</div>
+                        <div class="pf-c-card__footer">
+                            <div class="pf-c-form">${this.renderFederationCreateSettings()}</div>
+                        </div>
+                    </div>
+                </div>
+            </ak-form-group>
+            <ak-form-group open label="${msg("Flow settings")}">
+                <div class="pf-c-form">
+                    ${AKSourcePreAuthenticationFlowField({})} ${AKSourceAuthenticationFlowField({})}
+                    ${AKSourceEnrollmentFlowField({})}
+                </div>
+            </ak-form-group>`;
+    }
+
     protected renderFileSettings(): TemplateResult {
         return html`<ak-form-element-horizontal label=${msg("Metadata file")} name="metadataFile">
                 <input type="file" class="pf-c-form-control" accept=".xml" required />
@@ -475,6 +649,10 @@ export class SAMLSourceForm extends BaseSourceForm<SAMLSource> {
     }
 
     protected override renderForm(): TemplateResult {
+        if (this.configurationMode === ConfigurationMode.Federation && !this.instance) {
+            return this.renderFederationCreateForm();
+        }
+
         return html`<ak-text-input
                 label=${msg("Source Name")}
                 placeholder=${msg("Type a name for this source...")}
@@ -595,32 +773,17 @@ export class SAMLSourceForm extends BaseSourceForm<SAMLSource> {
             <ak-form-group open label="${msg("Protocol settings")}">
                 <div class="pf-c-form">
                     <div class="pf-c-card pf-m-selectable pf-m-selected">
-                        <div class="pf-c-card__body">
-                            <ak-toggle-group
-                                value=${this.configurationMode}
-                                @ak-toggle=${(ev: ToggleGroupEvent<ConfigurationMode>) => {
-                                    this.configurationMode = ev.value;
-                                }}
-                            >
-                                <option value=${ConfigurationMode.Manual}>
-                                    ${msg("Manual configuration")}
-                                </option>
-                                <option value=${ConfigurationMode.Metadata}>
-                                    ${msg("Metadata URL")}
-                                </option>
-                                <option value=${ConfigurationMode.File}>
-                                    ${msg("Metadata file")}
-                                </option>
-                            </ak-toggle-group>
-                        </div>
+                        <div class="pf-c-card__body">${this.renderModeToggle()}</div>
                         <div class="pf-c-card__footer">
                             <div class="pf-c-form">
                                 ${
-                                    this.configurationMode === ConfigurationMode.Metadata
-                                        ? this.renderMetadataSettings()
-                                        : this.configurationMode === ConfigurationMode.File
-                                          ? this.renderFileSettings()
-                                          : this.renderManualSettings()
+                                    this.configurationMode === ConfigurationMode.Federation
+                                        ? this.renderFederationSettings()
+                                        : this.configurationMode === ConfigurationMode.Metadata
+                                          ? this.renderMetadataSettings()
+                                          : this.configurationMode === ConfigurationMode.File
+                                            ? this.renderFileSettings()
+                                            : this.renderManualSettings()
                                 }
                             </div>
                         </div>

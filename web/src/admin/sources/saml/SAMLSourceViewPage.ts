@@ -1,6 +1,7 @@
 import "#admin/policies/BoundPoliciesList";
 import "#admin/rbac/ak-rbac-object-permission-page";
 import "#admin/sources/saml/SAMLSourceForm";
+import "#admin/sources/saml/SAMLSourceIDPTab";
 import "#admin/events/ObjectChangelog";
 import "#elements/CodeEditor";
 import "#elements/Tabs";
@@ -155,6 +156,29 @@ export class SAMLSourceViewPage extends AKElement {
                         </div>
                     </div>
                 </div>
+                ${
+                    this.source.isFederation
+                        ? html`<div
+                              role="tabpanel"
+                              tabindex="0"
+                              slot="page-identity-providers"
+                              id="page-identity-providers"
+                              aria-label="${msg("Federated IdPs")}"
+                              class="pf-c-page__main-section pf-m-no-padding-mobile"
+                          >
+                              <div class="pf-l-grid pf-m-gutter">
+                                  <div class="pf-c-card pf-l-grid__item pf-m-12-col">
+                                      <div class="pf-c-card__title">${msg("Federated IdPs")}</div>
+                                      <div class="pf-c-card__body">
+                                          <ak-source-saml-idp-tab
+                                              .parent=${this.source}
+                                          ></ak-source-saml-idp-tab>
+                                      </div>
+                                  </div>
+                              </div>
+                          </div>`
+                        : nothing
+                }
                 <div
                     role="tabpanel"
                     tabindex="0"

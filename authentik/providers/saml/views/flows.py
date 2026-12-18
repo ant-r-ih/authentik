@@ -26,7 +26,12 @@ from authentik.flows.planner import PLAN_CONTEXT_APPLICATION
 from authentik.flows.stage import ChallengeStageView
 from authentik.lib.views import bad_request_message
 from authentik.policies.utils import delete_none_values
-from authentik.providers.saml.models import SAMLBindings, SAMLProvider, SAMLSession
+from authentik.providers.saml.models import (
+    SAMLBindings,
+    SAMLProvider,
+    SAMLSession,
+    SAMLSessionServiceProvider,
+)
 from authentik.providers.saml.processors.assertion import AssertionProcessor
 from authentik.providers.saml.processors.authn_request_parser import AuthNRequest
 from authentik.providers.saml.utils.encoding import deflate_and_base64_encode, nice64
@@ -78,6 +83,11 @@ class SAMLFlowFinalView(ChallengeStageView):
             return self.executor.stage_invalid()
 
         auth_n_request: AuthNRequest = self.executor.plan.context[PLAN_CONTEXT_SAML_AUTH_N_REQUEST]
+        cfg = getattr(auth_n_request, "cfg", None)
+        target_binding = (
+            getattr(cfg, "sp_binding", None) or auth_n_request.sp_binding or provider.sp_binding
+        )
+        target_acs_url = getattr(cfg, "acs_url", None) or auth_n_request.acs_url or provider.acs_url
         try:
             processor = AssertionProcessor(provider, request, auth_n_request)
             response = processor.build_response()
@@ -91,7 +101,7 @@ class SAMLFlowFinalView(ChallengeStageView):
                     session_index=processor.session_index, provider=provider
                 ).delete()
 
-                SAMLSession.objects.update_or_create(
+                saml_session, _created = SAMLSession.objects.update_or_create(
                     session_index=processor.session_index,
                     provider=provider,
                     defaults={
@@ -104,6 +114,12 @@ class SAMLFlowFinalView(ChallengeStageView):
                         "expiring": True,
                     },
                 )
+                # Remember the nested SP, its SLS receives the logout of this session
+                nested_sp = getattr(cfg, "sp", None)
+                if nested_sp is not None:
+                    SAMLSessionServiceProvider.objects.update_or_create(
+                        saml_session=saml_session, defaults={"sp": nested_sp}
+                    )
         except SAMLException as exc:
             Event.new(
                 EventAction.CONFIGURATION_ERROR,
@@ -121,7 +137,7 @@ class SAMLFlowFinalView(ChallengeStageView):
             flow=self.executor.plan.flow_pk,
         ).from_http(self.request)
 
-        if provider.sp_binding == SAMLBindings.POST:
+        if target_binding == SAMLBindings.POST:
             form_attrs = delete_none_values(
                 {
                     REQUEST_KEY_SAML_RESPONSE: nice64(response),
@@ -132,7 +148,7 @@ class SAMLFlowFinalView(ChallengeStageView):
                 direct_response = TemplateResponse(
                     request,
                     "if/saml_form_post.html",
-                    {"redirect_uri": provider.acs_url, "attrs": form_attrs},
+                    {"redirect_uri": target_acs_url, "attrs": form_attrs},
                 )
                 add_never_cache_headers(direct_response)
                 direct_response["Pragma"] = "no-cache"
@@ -143,13 +159,13 @@ class SAMLFlowFinalView(ChallengeStageView):
                     "component": "ak-stage-autosubmit",
                     "title": self.executor.plan.context.get(
                         PLAN_CONTEXT_TITLE,
-                        _("Redirecting to {app}...").format(app=application.name),
+                        _("Redirecting to {app}...".format_map({"app": application.name})),
                     ),
-                    "url": provider.acs_url,
+                    "url": target_acs_url,
                     "attrs": form_attrs,
                 },
             )
-        if provider.sp_binding == SAMLBindings.REDIRECT:
+        if target_binding == SAMLBindings.REDIRECT:
             Event.log_deprecation(
                 DEPRECATION_SP_BINDING_REDIRECT,
                 (
@@ -168,13 +184,13 @@ class SAMLFlowFinalView(ChallengeStageView):
                 return HttpChallengeResponse(
                     RedirectChallenge(
                         instance={
-                            "to": f"{provider.acs_url}?{querystring}",
+                            "to": f"{target_acs_url}?{querystring}",
                             "final_redirect": True,
                         }
                     )
                 )
-            return redirect(f"{provider.acs_url}?{querystring}")
-        return bad_request_message(request, _("Invalid sp_binding specified"))
+            return redirect(f"{target_acs_url}?{querystring}")
+        return bad_request_message(request, "Invalid sp_binding specified")
 
     def get_challenge(self, *args, **kwargs) -> Challenge:
         return AutosubmitChallenge(data=kwargs)

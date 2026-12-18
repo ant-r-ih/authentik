@@ -1,4 +1,4 @@
-import { renderForm } from "./SAMLProviderFormForm.js";
+import { type ProviderConfigurationMode, renderForm } from "./SAMLProviderFormForm.js";
 
 import { aki } from "#common/api/client";
 
@@ -14,6 +14,7 @@ import {
     SAMLBindingsEnum,
     SAMLLogoutMethods,
     SAMLProvider,
+    SAMLProviderFederationRequest,
     CertificateKeyPair,
 } from "@goauthentik/api";
 
@@ -61,6 +62,7 @@ export class SAMLProviderFormPage extends BaseProviderForm<SAMLProvider> {
         this.hasSlsUrl = false;
         this.hasPostBinding = false;
         this.logoutMethod = SAMLLogoutMethods.FrontchannelIframe;
+        this.configurationMode = "manual";
     }
 
     @state()
@@ -74,7 +76,13 @@ export class SAMLProviderFormPage extends BaseProviderForm<SAMLProvider> {
         this.hasSigningKp = !!provider.signingKp;
         this.hasEncryptionKp = !!provider.encryptionKp;
         this.hasSlsUrl = !!provider.slsUrl;
-        this.configurationMode = provider.metadataUrl ? "metadata" : "manual";
+
+        this.configurationMode = provider.isFederation
+            ? "federation"
+            : provider.metadataUrl
+              ? "metadata"
+              : "manual";
+
         this.hasPostBinding = provider.slsBinding === SAMLBindingsEnum.Post;
         this.logoutMethod = provider.logoutMethod ?? SAMLLogoutMethods.FrontchannelIframe;
 
@@ -156,7 +164,30 @@ export class SAMLProviderFormPage extends BaseProviderForm<SAMLProvider> {
         }
     }
 
+    /**
+     * Creates the provider and imports the selected aggregate in one step. Only the fields
+     * of the federation create form are rendered, so the serialized form holds just those.
+     */
+    protected sendFederationCreate(data: SAMLProvider): Promise<SAMLProvider> {
+        const fields = data as unknown as Partial<SAMLProviderFederationRequest>;
+
+        return aki(ProvidersApi).providersSamlFederationCreate({
+            sAMLProviderFederationRequest: {
+                name: data.name,
+                authorizationFlow: data.authorizationFlow,
+                invalidationFlow: data.invalidationFlow,
+                fileRef: fields.fileRef ?? "",
+                signingCertificate: fields.signingCertificate || undefined,
+                createMissingRings: fields.createMissingRings ?? true,
+            },
+        });
+    }
+
     async send(data: SAMLProvider): Promise<SAMLProvider> {
+        if (this.configurationMode === "federation" && !this.instance) {
+            return this.sendFederationCreate(data);
+        }
+
         // If SLS binding is redirect, ensure logout method is not backchannel
         if (
             data.slsBinding === SAMLBindingsEnum.Redirect &&
@@ -187,6 +218,11 @@ export class SAMLProviderFormPage extends BaseProviderForm<SAMLProvider> {
         // explicitly in manual mode, otherwise it would keep updating the provider.
         if (this.configurationMode !== "metadata") {
             data.metadataUrl = "";
+        }
+
+        // A federation has no ACS URL of its own; its service providers bring theirs.
+        if (this.configurationMode === "federation") {
+            data.acsUrl = "";
         }
 
         const metadataFile =
@@ -285,6 +321,7 @@ export class SAMLProviderFormPage extends BaseProviderForm<SAMLProvider> {
             setEncryptionKeyMode,
             keyModeRevision: this.keyModeRevision,
             configurationMode: this.configurationMode,
+            allowedModes: ["manual", "metadata", "file", "federation"],
             setConfigurationMode: (ev: Event) => {
                 this.configurationMode = (ev as ToggleGroupEvent<ProviderConfigurationMode>).value;
             },
@@ -295,8 +332,6 @@ export class SAMLProviderFormPage extends BaseProviderForm<SAMLProvider> {
 type KeyMode = "kp" | "ring";
 
 type KeyUsage = "signing" | "verification" | "encryption";
-
-type ProviderConfigurationMode = "manual" | "metadata" | "file";
 
 declare global {
     interface HTMLElementTagNameMap {

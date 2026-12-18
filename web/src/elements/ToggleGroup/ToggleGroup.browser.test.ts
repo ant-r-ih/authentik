@@ -57,6 +57,25 @@ describe("ak-toggle-group", () => {
         expect(serializeForm([akfeh])).toEqual({ mode: "b" });
     });
 
+    it("renders a disabled option as a disabled button that cannot be selected", async () => {
+        const group = await mount(
+            html`<ak-toggle-group value="a">
+                <option value="a">A</option>
+                <option value="b" disabled>B</option>
+            </ak-toggle-group>`,
+        );
+
+        let fired = false;
+        group.addEventListener("ak-toggle", () => (fired = true));
+
+        const button = group.renderRoot.querySelectorAll("button")[1];
+        expect(button.disabled).toBe(true);
+
+        click(group, 1);
+        expect(fired).toBe(false);
+        expect(group.value).toBe("a");
+    });
+
     it("reflects the compact property to the attribute", async () => {
         const group = await mount(html`<ak-toggle-group>${options()}</ak-toggle-group>`);
         expect(group.hasAttribute("compact")).toBe(false);
